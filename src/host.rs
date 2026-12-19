@@ -85,9 +85,9 @@ pub(crate) trait Painted {
     fn bounds(&self) -> ([i32; 3], [i32; 3]);
     /// The ground: its tile and base height
     fn surface(&self) -> Option<(i32, i32, i32)>;
-    /// A known deck over a tile, with its own heights rather than the land's.
-    fn deck(&self, _rotation: u32, _zoom: u32, _offset: [i32; 2], _size: [i32; 2]) -> Option<(i32, i32, [i32; 4])> {
-        None
+    /// Masked snow attached to a ground sprite
+    fn is_snow(&self) -> bool {
+        false
     }
 }
 
@@ -145,6 +145,8 @@ const EMPTY: Extent = [u16::MAX, 0];
 pub(crate) struct Renderer {
     atlas: Atlas,
     sprites: HashMap<SpriteAt, Option<Sprite>, BuildHasherDefault<FastHasher>>, // None: no pixels there, or no room
+    /// Ground through snow, in paint order, keyed by the full sprites' atlas origins
+    baked: HashMap<Box<[u32]>, Sprite, BuildHasherDefault<FastHasher>>,
     full: bool, // a sprite found no room: start over next frame
     remaps: Vec<u8>,
     remap_places: HashMap<usize, (u32, u32)>, // the game's maps (by address) → offset and size in remaps
@@ -191,6 +193,7 @@ impl Renderer {
         Self {
             atlas: Atlas::default(),
             sprites: HashMap::default(),
+            baked: HashMap::default(),
             full: false,
             remaps: Vec::new(),
             remap_places: HashMap::new(),
@@ -285,6 +288,7 @@ impl Renderer {
     fn start_over(&mut self) {
         self.atlas.clear();
         self.sprites.clear();
+        self.baked.clear();
         self.remaps.clear();
         self.remap_places.clear();
         self.extents.clear();
@@ -380,6 +384,66 @@ impl Renderer {
         sprite
     }
 
+    // Bake whole sprites, never the separately cropped pieces of ground and snow. Every column
+    // then samples the same texture, including through the snow mask's transparent pixels.
+    fn bake(&mut self, layers: &[Sprite]) -> Option<Sprite> {
+        let ground = layers[0];
+        let left = layers.iter().map(|s| s.x_offset).min()?;
+        let top = layers.iter().map(|s| s.y_offset).min()?;
+        let width = layers.iter().map(|s| s.x_offset + s.width).max()? - left;
+        let height = layers.iter().map(|s| s.y_offset + s.height).max()? - top;
+        let (atlas_x, atlas_y) = self.atlas.place(width.try_into().ok()?, height.try_into().ok()?)?;
+        for layer in layers {
+            let x = atlas_x + (layer.x_offset - left) as u16;
+            let y = atlas_y + (layer.y_offset - top) as u16;
+            self.atlas
+                .overlay((layer.atlas_x, layer.atlas_y), (x, y), layer.width, layer.height);
+        }
+        let sprite = Sprite {
+            atlas_x,
+            atlas_y,
+            width,
+            height,
+            x_offset: left,
+            y_offset: top,
+            extents: self.extents.len() as u32,
+            ..ground
+        };
+        self.extents.resize(self.extents.len() + width as usize, EMPTY);
+        self.measure(&sprite);
+        Some(sprite)
+    }
+
+    // Snow may have edge blends underneath it. Flatten those too, but never cross a tile,
+    // a different sort box or a blend that needs the framebuffer. Leave later attachments alone.
+    fn bake_snow<P: Painted>(
+        &mut self,
+        painted: &[P],
+        zoom: u32,
+        layers: &mut Vec<Sprite>,
+        key: &mut Vec<u32>,
+    ) -> Option<Sprite> {
+        layers.clear();
+        key.clear();
+        for p in painted {
+            if p.position() != painted[0].position() {
+                return None;
+            }
+            let s = self.sprites.get(&Self::sprite_key(p, zoom))?.as_ref()?;
+            if s.flags & BLENDED != 0 || s.drawn.is_some() {
+                return None;
+            }
+            layers.push(*s);
+            key.push(u32::from(s.atlas_y) * ATLAS_SIZE + u32::from(s.atlas_x));
+        }
+        if let Some(sprite) = self.baked.get(key.as_slice()) {
+            return Some(*sprite);
+        }
+        let sprite = self.bake(layers)?;
+        self.baked.insert(key.as_slice().into(), sprite);
+        Some(sprite)
+    }
+
     // Finds the rows each of a drawn sprite's columns shows anything on
     fn measure(&mut self, sprite: &Sprite) {
         let pixels = self.atlas.pixels();
@@ -413,7 +477,6 @@ impl Renderer {
     // What the parallel pass reads
     fn kept(&self) -> Kept<'_> {
         Kept {
-            rotation: self.rotation.unwrap_or_default(),
             sprites: &self.sprites,
             slopes: &self.slopes,
             extents: &self.extents,
@@ -434,15 +497,7 @@ impl Renderer {
         let (image_id, mask) = painted.image();
         let (x, y) = painted.position();
         let sprite = self.sprite(game, image_id, mask, zoom, x, y)?;
-        let mut image = crop(
-            painted,
-            &sprite,
-            &self.extents,
-            column,
-            bounds,
-            zoom,
-            self.rotation.unwrap_or_default(),
-        )?;
+        let mut image = crop(painted, &sprite, &self.extents, column, bounds, zoom)?;
         if on_tile_slope(&image) {
             for (height, corner) in image.corner_heights.iter_mut().zip(TILE_CORNERS) {
                 let asked = game.land_height(image.tile_x + corner[0], image.tile_y + corner[1]);
@@ -557,7 +612,7 @@ impl Renderer {
                 EMIT_RUN,
                 |column| column.images.len(),
                 |first, columns, at, images| {
-                    let (mut pending, mut slot) = (Vec::new(), 0);
+                    let (mut pending, mut snow, mut slot) = (Vec::new(), Vec::new(), 0);
                     for (index, column) in columns.iter().enumerate() {
                         let index = (first + index) as u32;
                         let column = &sight.clip(column);
@@ -569,6 +624,9 @@ impl Renderer {
                             continue;
                         }
                         for (n, painted) in column.images.iter().enumerate() {
+                            if painted.is_snow() {
+                                snow.push(((at + slot) as u32, index, n as u32));
+                            }
                             let image = match kept.emit(painted, index, column, zoom) {
                                 Ok(Some(image)) => over_ground(column.images, n, image),
                                 Ok(None) => Image::default(),
@@ -581,14 +639,35 @@ impl Renderer {
                             slot += 1;
                         }
                     }
-                    pending
+                    (pending, snow)
                 },
             )
         };
-        for (at, column, n) in pendings.into_iter().flatten() {
+        for &(at, column, n) in pendings.iter().flat_map(|(pending, _)| pending) {
             let bounds = &sight.clip(&columns[column as usize]);
             if let Some(image) = self.emit(game, &bounds.images[n as usize], column, bounds, zoom) {
                 images[at as usize] = over_ground(bounds.images, n as usize, image);
+            }
+        }
+        let (mut layers, mut key) = (Vec::new(), Vec::new());
+        for (at, column, n) in pendings.into_iter().flat_map(|(_, snow)| snow) {
+            let bounds = sight.clip(&columns[column as usize]);
+            let (at, n) = (at as usize, n as usize);
+            let mut first = n;
+            while first > 0 && same_surface(&bounds.images[first - 1], &bounds.images[n]) {
+                first -= 1;
+            }
+            let start = at - (n - first);
+            let ground = &images[start];
+            if first == n || !on_tile_slope(ground) {
+                continue;
+            }
+            if let Some(sprite) = self.bake_snow(&bounds.images[first..=n], zoom, &mut layers, &mut key)
+                && let Some(mut image) = crop(&bounds.images[first], &sprite, &self.extents, column, &bounds, zoom)
+            {
+                image.corner_heights = ground.corner_heights;
+                images[start..at].fill(Image::default());
+                images[at] = image;
             }
         }
         self.images = images;
@@ -630,9 +709,6 @@ impl Renderer {
             let smoothed = self.draw_times.entry(key).or_insert(seconds);
             *smoothed += (seconds - *smoothed) * DRAW_SMOOTHING;
         }
-        if let Some(demo) = &self.demo {
-            demo.keep_lean(&scene, &target, eye, || game.palette());
-        }
         Ok(())
     }
 }
@@ -654,11 +730,15 @@ fn target(frame: &Frame) -> Target {
 /// right after it, as the same tile's in the same box (a tile's other images, as its cliffs, sort before or after it in
 /// their own boxes)
 fn over_ground<P: Painted>(images: &[P], n: usize, mut image: Image) -> Image {
-    let tile = |painted: &P| painted.surface().map(|(x, y, _)| (x, y, painted.bounds()));
-    if n > 0 && tile(&images[n]).is_some() && tile(&images[n]) == tile(&images[n - 1]) {
+    if n > 0 && same_surface(&images[n], &images[n - 1]) {
         image.flags |= OVERLAY;
     }
     image
+}
+
+fn same_surface<P: Painted>(a: &P, b: &P) -> bool {
+    let tile = |p: &P| p.surface().map(|(x, y, _)| (x, y, p.bounds()));
+    tile(a).is_some() && tile(a) == tile(b)
 }
 
 /// The view units whose images can show on the viewport, seen from an eye: the most a point of the view moves on the
@@ -734,7 +814,6 @@ impl Sight {
 
 /// The sprites and slopes kept so far, which the parallel pass reads
 struct Kept<'a> {
-    rotation: u32,
     sprites: &'a HashMap<SpriteAt, Option<Sprite>, BuildHasherDefault<FastHasher>>,
     slopes: &'a HashMap<(u64, u64), Option<[i32; 4]>, BuildHasherDefault<FastHasher>>,
     extents: &'a [Extent],
@@ -753,7 +832,7 @@ impl Kept<'_> {
         if sprite.drawn.is_some_and(|drawn| drawn != self.frame) {
             return Err(());
         }
-        let Some(mut image) = crop(painted, &sprite, self.extents, column, bounds, zoom, self.rotation) else {
+        let Some(mut image) = crop(painted, &sprite, self.extents, column, bounds, zoom) else {
             return Ok(None);
         };
         if on_tile_slope(&image) {
@@ -785,7 +864,6 @@ fn crop<P: Painted>(
     column: u32,
     bounds: &Column<P>,
     zoom: u32,
-    rotation: u32,
 ) -> Option<Image> {
     let (x, y) = painted.position();
     let (left, top) = ((x >> zoom) + sprite.x_offset, (y >> zoom) + sprite.y_offset);
@@ -796,17 +874,14 @@ fn crop<P: Painted>(
     if from >= to {
         return None;
     }
-    // Keep the full texture extent in padding, not in the rasterized rectangle.
-    // A lean can read the rows of the same sprite in the next paint column.
+    // Only the columns, and rows, with something on them
     let extents = &extents[sprite.extents as usize..][(from - left) as usize..(to - left) as usize];
     let first = extents.iter().position(|e| e[0] < e[1])?;
-    let (bounds_min, bounds_max) = painted.bounds();
-    let surface = painted.surface();
     let last = extents.iter().rposition(|e| e[0] < e[1])?;
+    let (from, to) = (from + first as i32, from + last as i32 + 1);
     let (shows_from, shows_to) = extents[first..=last]
         .iter()
         .fold((u16::MAX, 0), |(a, b), e| (a.min(e[0]), b.max(e[1])));
-    let (from, to) = (from + first as i32, from + last as i32 + 1);
     let (from_y, to_y) = (
         (top + i32::from(shows_from)).max(bounds.top >> zoom),
         (top + i32::from(shows_to)).min(bounds.bottom >> zoom),
@@ -814,6 +889,7 @@ fn crop<P: Painted>(
     if from_y >= to_y {
         return None;
     }
+    let (bounds_min, bounds_max) = painted.bounds();
     let mut image = Image {
         view_x: from << zoom,
         view_y: from_y << zoom,
@@ -821,13 +897,6 @@ fn crop<P: Painted>(
         atlas_y: (i32::from(sprite.atlas_y) + from_y - top) as u16,
         width: (to - from) as u16,
         height: (to_y - from_y) as u16,
-        padding: [
-            (from - left) as u16,
-            (left + sprite.width - to) as u16,
-            (from_y - top) as u16,
-            (top + sprite.height - to_y) as u16,
-        ],
-        zoom,
         bounds_min,
         bounds_max,
         flags: (column << COLUMN_SHIFT) | sprite.flags,
@@ -835,21 +904,11 @@ fn crop<P: Painted>(
         remap_size: sprite.remap_size,
         ..Image::default()
     };
-    if let Some((tile_x, tile_y, base_height)) = surface {
+    if let Some((tile_x, tile_y, base_height)) = painted.surface() {
         image.flags |= SURFACE;
         image.tile_x = tile_x;
         image.tile_y = tile_y;
         image.base_height = base_height;
-    } else if let Some((tile_x, tile_y, heights)) = painted.deck(
-        rotation,
-        zoom,
-        [sprite.x_offset, sprite.y_offset],
-        [sprite.width, sprite.height],
-    ) {
-        image.flags |= crate::geometry::DECK;
-        image.tile_x = tile_x;
-        image.tile_y = tile_y;
-        image.corner_heights = heights;
     }
     Some(image)
 }
@@ -933,14 +992,14 @@ mod tests {
             bottom: 100,
             images: &[] as &[At],
         };
-        let image = crop(&At(10, 20), &sprite, &extents, 0, &column(-100, 100), 0, 0).unwrap();
+        let image = crop(&At(10, 20), &sprite, &extents, 0, &column(-100, 100), 0).unwrap();
         assert_eq!((image.view_x, image.view_y, image.width, image.height), (11, 21, 2, 4));
         assert_eq!((image.atlas_x, image.atlas_y), (102, 51));
         // Its column takes one of the two
-        let image = crop(&At(10, 20), &sprite, &extents, 0, &column(12, 100), 0, 0).unwrap();
+        let image = crop(&At(10, 20), &sprite, &extents, 0, &column(12, 100), 0).unwrap();
         assert_eq!((image.view_x, image.view_y, image.width, image.height), (12, 22, 1, 3));
         assert!(
-            crop(&At(10, 20), &sprite, &extents, 0, &column(-100, 11), 0, 0).is_none(),
+            crop(&At(10, 20), &sprite, &extents, 0, &column(-100, 11), 0).is_none(),
             "nothing shows there"
         );
     }
@@ -1134,9 +1193,13 @@ mod tests {
                     let (x, y) = (-32 + (column << at.zoom), top + (row << at.zoom));
                     if on_tile(at.image & !OVERLAYS, 2 * i64::from(x) + 1, 2 * i64::from(y) + 1) {
                         // Overlays: a checkerboard, or snow over all the tile, or a checkerboard on its right
+                        let dusted = (3 * x + y).rem_euclid(7) < 3;
                         let index = match at.image & OVERLAYS {
                             0 => 5,
                             SNOW_IMAGE => 8,
+                            DUSTING | PREBAKED if dusted => 8,
+                            DUSTING => continue,
+                            PREBAKED if (x + y).rem_euclid(2) != 0 => 5,
                             CLIFF_IMAGE if y < top + 2 => 3,
                             CLIFF_IMAGE => continue,
                             PATCHY_IMAGE if x < 0 || (x + y).rem_euclid(2) != 0 => continue,
@@ -1165,7 +1228,10 @@ mod tests {
     /// A tile's image with this is another of its images in its own box, sorted before its ground (as a cliff): a sliver
     /// of the tile's top
     const CLIFF_IMAGE: u64 = 1 << 44;
-    const OVERLAYS: u64 = OVERLAY_IMAGE | SNOW_IMAGE | PATCHY_IMAGE | CLIFF_IMAGE;
+    const DUSTING: u64 = 1 << 45;
+    // Ground, a checkerboard edge blend and irregular snow, drawn as a single sprite by the game
+    const PREBAKED: u64 = 1 << 46;
+    const OVERLAYS: u64 = OVERLAY_IMAGE | SNOW_IMAGE | PATCHY_IMAGE | CLIFF_IMAGE | DUSTING | PREBAKED;
 
     #[derive(Clone, Copy)]
     struct Tile {
@@ -1193,6 +1259,9 @@ mod tests {
         }
         fn surface(&self) -> Option<(i32, i32, i32)> {
             Some((self.x, self.y, self.base))
+        }
+        fn is_snow(&self) -> bool {
+            self.image & (SNOW_IMAGE | DUSTING) != 0
         }
     }
 
@@ -1293,6 +1362,25 @@ mod tests {
             swing(&tiles, zoom, |pixels, time| {
                 let seams = pixels.iter().filter(|&&index| index != 7 && index != 8).count();
                 assert_eq!(seams, 0, "zoom {zoom}, {time} s into the swing");
+            });
+        }
+    }
+
+    #[test]
+    fn masked_snow_moves_exactly_like_a_single_ground_sprite() {
+        let layers = hills(&[OVERLAY_IMAGE, DUSTING]);
+        let mut single = hills(&[]);
+        for tile in &mut single {
+            tile.image |= PREBAKED;
+        }
+        for zoom in [0, 1, 2] {
+            let mut expected = Vec::new();
+            swing(&single, zoom, |pixels, _| expected.push(pixels.to_vec()));
+            let mut frames = expected.into_iter();
+            swing(&layers, zoom, |pixels, time| {
+                let ground = frames.next().unwrap();
+                let differences = pixels.iter().zip(ground).filter(|(a, b)| **a != *b).count();
+                assert_eq!(differences, 0, "zoom {zoom}, {time} s into the swing");
             });
         }
     }

@@ -26,11 +26,9 @@ pub const GROUND: u32 = 0x8;
 /// An image's flag: SURFACE, but drawn over its tile's ground (an edge blend, snow, grid lines). It lies on the ground's
 /// planes, and on a sloped tile takes the margin only off its tile's ground (`Card::under`): within it the margin would
 /// fill in its holes (the edge blends' dithering) as the eye moves, but past it the overlays of neighbouring tiles part
-/// as the ground does, and the ground under them showed through as seams (in the snow). Moved whole pixels
-/// (`reference::Placed::snap`), its ground says where its holes are, on level tiles too.
+/// as the ground does, and the ground under them showed through as seams (in the snow). On cards too: seen a sprite
+/// pixel to a pixel, its dithering is kept to the pixels' checkerboard (`reference::Placed::snap`).
 pub const OVERLAY: u32 = 0x10;
-/// A deck with its own corner heights, independent of the terrain underneath it.
-pub const DECK: u32 = 0x20;
 pub const COLUMN_SHIFT: u32 = 8;
 
 /// An image as the game painted it, cropped to its paint column, with its sprite in the atlas
@@ -51,9 +49,6 @@ pub struct Image {
     pub tile_y: i32,
     pub corner_heights: [i32; 4],
     pub base_height: i32,
-    /// Original sprite outside the painted slice: left, right, top and bottom.
-    pub padding: [u16; 4],
-    pub zoom: u32,
 }
 
 /// Where the game's viewport looks
@@ -98,10 +93,6 @@ pub struct Card {
     pub fold: [i32; 3],
     /// An overlay on a sloped tile (GROUND): its tile's ground sprite, which says where the tile is
     pub under: Under,
-    /// Tile centre in view units. All paint columns and overlays use the same point, on the
-    /// shared diagonal for folded tiles, to round lateral motion (`reference::Placed::snap`).
-    pub anchor: [f32; 2],
-    pub padding: [u16; 4],
 }
 
 /// An overlay's tile's ground sprite (`Card::under`): where it is in the atlas and how far right and down of the
@@ -120,29 +111,20 @@ pub struct Under {
 /// the same box
 fn ground_under(images: &[Image], at: usize) -> Under {
     let image = &images[at];
-    // A cropped-out attachment has a default (unflagged) Image in the list.
-    // It mustn't stop the search for the ground beneath subsequent attachments.
-    let Some(ground) = images[..at]
-        .iter()
-        .rev()
-        .find(|image| image.width != 0 && image.flags & OVERLAY == 0)
-    else {
+    let Some(ground) = images[..at].iter().rev().find(|image| image.flags & OVERLAY == 0) else {
         return Under::default();
     };
     let place = |image: &Image| (image.tile_x, image.tile_y, image.bounds_min, image.bounds_max);
-    if ground.flags & SURFACE == 0
-        || ground.flags >> COLUMN_SHIFT != image.flags >> COLUMN_SHIFT
-        || place(ground) != place(image)
-    {
+    if ground.width == 0 || place(ground) != place(image) {
         return Under::default();
     }
     Under {
-        atlas_x: ground.atlas_x - ground.padding[0],
-        atlas_y: ground.atlas_y - ground.padding[2],
-        width: ground.width + ground.padding[0] + ground.padding[1],
-        height: ground.height + ground.padding[2] + ground.padding[3],
-        view_x: ground.view_x - image.view_x - (i32::from(ground.padding[0]) << ground.zoom),
-        view_y: ground.view_y - image.view_y - (i32::from(ground.padding[2]) << ground.zoom),
+        atlas_x: ground.atlas_x,
+        atlas_y: ground.atlas_y,
+        width: ground.width,
+        height: ground.height,
+        view_x: ground.view_x - image.view_x,
+        view_y: ground.view_y - image.view_y,
     }
 }
 
@@ -301,7 +283,6 @@ impl Placer {
                 atlas_y: image.atlas_y,
                 width: image.width,
                 height: image.height,
-                padding: image.padding,
                 flags: image.flags
                     | if sloped(image) && (image.flags & OVERLAY == 0 || under.width > 0) {
                         GROUND
@@ -312,15 +293,6 @@ impl Placer {
                 remap_size: image.remap_size,
                 fold,
                 under,
-                anchor: if on_tile_slope(image) {
-                    let (x, y) = rotate(f64::from(image.tile_x) + 16.0, f64::from(image.tile_y) + 16.0, rotation);
-                    let h = image.corner_heights;
-                    let i = diagonal(h);
-                    let z = (f64::from(h[i]) + f64::from(h[i + 2])) / 2.0;
-                    [(y - x - view_x) as f32, ((x + y) / 2.0 - z - view_y) as f32]
-                } else {
-                    [0.0; 2]
-                },
             }
         };
         // Across threads, each image's cards in their places, with the ground's heights, which the ground follows.
@@ -398,28 +370,21 @@ const PLACE_RUN: usize = 4096;
 /// Whether an image lies on its tile's slope, so its card needs the land's heights at the tile's corners: the ground
 /// (water on the tile lies flat instead), not its cliff edges
 pub fn on_tile_slope(image: &Image) -> bool {
-    image.flags & SURFACE != 0 && tile_top(image.bounds_min, image.bounds_max)
-}
-
-pub fn tile_top(min: [i32; 3], max: [i32; 3]) -> bool {
-    let span = |axis: usize| min[axis].abs_diff(max[axis]);
-    span(2) <= 2 && span(0) >= 28 && span(1) >= 28
-}
-
-fn follows_corners(image: &Image) -> bool {
-    image.flags & DECK != 0 || on_tile_slope(image)
+    let (min, max) = (image.bounds_min, image.bounds_max);
+    let span = |axis: usize| (min[axis] - max[axis]).unsigned_abs();
+    image.flags & SURFACE != 0 && span(2) <= 2 && span(0) >= 28 && span(1) >= 28
 }
 
 /// Whether an image's ground tile isn't level: it meets level neighbours on another plane
 fn sloped(image: &Image) -> bool {
     let h = image.corner_heights;
-    follows_corners(image) && h.iter().any(|&height| height != h[0])
+    on_tile_slope(image) && h.iter().any(|&height| height != h[0])
 }
 
 /// Whether an image's ground tile is folded (`Planes::Folded`): two cards
 fn folded(image: &Image) -> bool {
     let h = image.corner_heights;
-    follows_corners(image) && h[0] + h[2] != h[1] + h[3]
+    on_tile_slope(image) && h[0] + h[2] != h[1] + h[3]
 }
 
 enum Planes {
@@ -429,15 +394,9 @@ enum Planes {
     Folded(Plane, Plane, [i32; 3]),
 }
 
-// Fold along the diagonal whose ends are level (lower ones for a valley), as the game draws it.
-fn diagonal(h: [i32; 4]) -> usize {
-    let key = |d: usize| ((h[d] - h[d + 2]).abs(), h[d] + h[d + 2]);
-    usize::from(key(1) < key(0))
-}
-
 // The plane or planes an image lies on
 fn planes(image: &Image, rotation: u32) -> Planes {
-    if !follows_corners(image) {
+    if !on_tile_slope(image) {
         let (plane, centre) = plane_on(image, rotation);
         return Planes::One(facing_camera(plane, centre));
     }
@@ -478,7 +437,8 @@ fn planes(image: &Image, rotation: u32) -> Planes {
         return Planes::One(facing_camera(plane, centre));
     }
     // Otherwise folded along the diagonal whose ends are level (lower ones, for a valley), as the game draws it
-    let d = diagonal(h);
+    let diagonal = |d: usize| ((h[d] - h[d + 2]).abs(), h[d] + h[d + 2]);
+    let d = if diagonal(1) < diagonal(0) { 1 } else { 0 };
     let (p, q, r, s) = (d, d + 2, d + 1, (d + 3) % 4);
 
     // Where the corners are on the screen, in half view units from the image's top-left
@@ -582,31 +542,6 @@ fn plane_on(image: &Image, rotation: u32) -> (Plane, Vec3) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cropped_attachment_does_not_orphan_snow() {
-        let ground = Image {
-            flags: SURFACE | (3 << COLUMN_SHIFT),
-            width: 30,
-            height: 32,
-            atlas_x: 12,
-            padding: [2, 32, 0, 0],
-            ..Default::default()
-        };
-        let overlay = Image {
-            flags: ground.flags | OVERLAY,
-            ..ground
-        };
-        let mut images = [ground, Image::default(), overlay, overlay];
-        let under = ground_under(&images, 3);
-        assert_eq!((under.atlas_x, under.width, under.view_x), (10, 64, -2));
-        images[0].flags = SURFACE | (2 << COLUMN_SHIFT);
-        assert_eq!(
-            ground_under(&images, 3).width,
-            0,
-            "never borrow another column's ground"
-        );
-    }
 
     fn scene(rotation: u32) -> ViewRect {
         ViewRect {

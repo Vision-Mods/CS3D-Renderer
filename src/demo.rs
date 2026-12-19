@@ -11,7 +11,7 @@
 //! It runs on its own clock, a 60th of a second a frame, so however long the game takes to draw them the frames play
 //! back smoothly, and all loop seamlessly. Player rotations wait until it's done.
 
-use crate::camera::{Eye, Pose};
+use crate::camera::Pose;
 use crate::gpu::Gpu;
 use crate::headset::{EyeTarget, HeadsetRenderer};
 use crate::reference::{SCREEN_DISTANCE, SCREEN_WIDTH, Scene, Target};
@@ -146,23 +146,6 @@ impl Demo {
     /// Whether the frame is shot through the headset renderer (`capture_vr`), not as drawn (`capture`)
     pub fn in_vr(&self) -> bool {
         self.phase == Some(Phase::Vr)
-    }
-
-    /// Record the eye each frame, and one scene near full lean for replay.
-    pub fn keep_lean(&self, scene: &Scene, view: &Target, eye: Eye, palette: impl FnOnce() -> Option<[u8; 1024]>) {
-        if self.phase != Some(Phase::Lean) || std::env::var_os("CS3D_RENDERER_DEMO_DUMP").is_none() {
-            return;
-        }
-        let dir = self.dir.join("kept");
-        let kept = crate::replay::save_eye(&dir, eye, self.drawn == 0).and_then(|()| {
-            if self.drawn == 100 {
-                crate::replay::save_scene(&dir, scene, view, &palette().unwrap_or_else(grey_palette))?;
-            }
-            Ok(())
-        });
-        if let Err(error) = kept {
-            eprintln!("CS3D Renderer demo: can't keep the lean in {}: {error}", dir.display());
-        }
     }
 
     /// The demo's time for this frame
@@ -489,28 +472,23 @@ fn downsample(data: &[u8], pitch: usize, size: (u32, u32)) -> Vec<u8> {
     rgb
 }
 
-pub(crate) fn rgb_pixels(indices: &[u8], palette: &[u8; 1024]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity(indices.len() * 3);
-    for &index in indices {
-        rgb.extend_from_slice(&palette[usize::from(index) * 4..][..3]);
-    }
-    rgb
-}
-
-pub(crate) fn write_ppm(path: &Path, width: u32, height: u32, rgb: &[u8]) -> std::io::Result<()> {
-    let mut file = std::fs::File::create(path)?;
-    write!(file, "P6\n{width} {height}\n255\n")?;
-    file.write_all(rgb)
-}
-
 // Writes shots as they come, then `done` once the demo stops sending
 fn write_shots(shots: Receiver<Shot>, done: &Path) {
     for shot in shots {
         let rgb = match shot.pixels {
-            Pixels::Indexed(indices, palette) => rgb_pixels(&indices, &palette),
+            Pixels::Indexed(indices, palette) => {
+                let mut rgb = Vec::with_capacity(indices.len() * 3);
+                for &index in &indices {
+                    rgb.extend_from_slice(&palette[usize::from(index) * 4..][..3]);
+                }
+                rgb
+            }
             Pixels::Rgb(rgb) => rgb,
         };
-        let written = write_ppm(&shot.path, shot.width, shot.height, &rgb);
+        let written = std::fs::File::create(&shot.path).and_then(|mut file| {
+            write!(file, "P6\n{} {}\n255\n", shot.width, shot.height)?;
+            file.write_all(&rgb)
+        });
         if let Err(error) = written {
             eprintln!("CS3D Renderer demo: can't write {}: {error}", shot.path.display());
         }

@@ -179,9 +179,6 @@ pub(crate) struct Placed {
     pub under_offset: [i32; 2],
     /// An overlay seen a sprite pixel to a pixel (`snap`): 2 | the parity of its pixels at rest; 0 for none
     pub dither: u32,
-    /// Whole-pixel origin for overlay and underlying texture reads only. Coverage and depth stay projected:
-    /// moving the ground itself can expose seams or cover roads in neighbouring columns.
-    pub snap: Option<[i32; 2]>,
 }
 
 impl Placed {
@@ -278,8 +275,7 @@ impl Placed {
             return Some(self.at(s as i32, t as i32));
         }
         if self.under_size != 0 && inside(s, t) && under(s, t) {
-            // A transparent projected texel can still have a visible texture sample.
-            return self.snap.map(|_| self.at(s as i32, t as i32));
+            return None;
         }
         // On a dithered overlay, those on the pixel's parity (`snap`): across and along where the sprite pixel there is
         // on it, else beside, the margin's way then towards the nearer edge; their holes are holes. Where one card's
@@ -293,17 +289,6 @@ impl Placed {
         if self.dither != 0 {
             if ds == 0 && dt == 0 {
                 return None;
-            }
-            // At a paint cut or tile edge, the ground's margin can cover this pixel
-            // even when the local overlay texel is clear. If the locked texture is
-            // on the tile, use the ground's coverage and let that texture decide opacity.
-            if let Some([left, top]) = self.snap
-                && under(i64::from(x - left), i64::from(y - top))
-                && let Some((a, b)) = [(s + ds, t), (s, t + dt), (s + ds, t + dt)]
-                    .into_iter()
-                    .find(|&(a, b)| inside(a, b) && under(a, b))
-            {
-                return Some(self.at(a as i32, b as i32));
             }
             let toward = |a: i64, q: i64| if a >= 0 && 2 * (a - q * w) < w { -1 } else { 1 };
             let ms = if ds != 0 { ds } else { toward(u, s) };
@@ -461,43 +446,6 @@ fn place_with(
             push[c] = linear_push(depth, metres_per_unit);
             quad[c] = project(x, y, sink(push[c]));
         }
-        // Use the same texture displacement for the ground seen through an overlay's
-        // holes. Otherwise the hole stays put but the colour in it flickers. A folded
-        // tile may have a second ground card before its first overlay.
-        let mut under = card.under;
-        let mut under_offset = [under.view_x, under.view_y].map(|d| -(i64::from(d) / sprite_scale) as i32);
-        let lateral = view_per_pixel == scale && eye.z == 0.0;
-        if lateral
-            && card.flags & (CARD_SURFACE | CARD_OVERLAY | CARD_BLENDED) == CARD_SURFACE
-            && let Some(overlay) = scene.cards[index + 1..].iter().take(2).find(|next| {
-                next.flags & (CARD_OVERLAY | CARD_BLENDED) == CARD_OVERLAY
-                    && next.flags >> CARD_COLUMN_SHIFT == card.flags >> CARD_COLUMN_SHIFT
-                    && next.anchor == card.anchor
-                    && next.under.width != 0
-                    && next.under.atlas_x.checked_add(card.padding[0]) == Some(card.atlas_x)
-                    && next.under.atlas_y.checked_add(card.padding[2]) == Some(card.atlas_y)
-            })
-        {
-            under = overlay.under;
-            under_offset = [i32::from(card.padding[0]), i32::from(card.padding[2])];
-        }
-        // Stabilize the texture during lateral lean at 1:1 when we have a ground mask.
-        let snap = (lateral && card.flags & CARD_BLENDED == 0 && under.width != 0).then(|| {
-            let moved = |x: f64, y: f64| {
-                let depth = f64::from(card.depth) + f64::from(card.depth_step_x) * x + f64::from(card.depth_step_y) * y;
-                let p = project(x, y, sink(linear_push(depth, metres_per_unit)));
-                (p.x - x / view_per_pixel, p.y - y / view_per_pixel)
-            };
-            // The same tile centre for every column and overlay.
-            let (dx, dy) = moved(f64::from(card.anchor[0]), f64::from(card.anchor[1]));
-            // At rest pixel x shows sprite pixel x - n, n = ceil(view_x / view_per_pixel - 1/2)
-            let n = |at: f32, by: f64| (f64::from(at) / view_per_pixel - 0.5).ceil() as i32 + by.round() as i32;
-            // Round on the checkerboard lattice, not separately on x and y: neighbouring tiles and
-            // the projected samples filling a gap must agree on the dither phase.
-            let a = ((dx + dy) * 0.5).round();
-            let b = ((dx - dy) * 0.5).round();
-            [n(card.view_x, a + b), n(card.view_y, a - b)]
-        });
 
         let min_x = quad.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
         let max_x = quad.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
@@ -537,10 +485,10 @@ fn place_with(
             } else {
                 0
             },
-            under_origin: u32::from(under.atlas_y) * ATLAS_SIZE + u32::from(under.atlas_x),
-            under_size: u32::from(under.width) | u32::from(under.height) << 16,
+            under_origin: u32::from(card.under.atlas_y) * ATLAS_SIZE + u32::from(card.under.atlas_x),
+            under_size: u32::from(card.under.width) | u32::from(card.under.height) << 16,
             // The overlay's sprite pixels on the ground's: both are the game's sprites at one zoom, whole pixels apart
-            under_offset,
+            under_offset: [card.under.view_x, card.under.view_y].map(|d| -(i64::from(d) / sprite_scale) as i32),
             // At rest pixel x samples sprite pixel x - n, n = ceil(view_x / view_per_pixel - 1/2)
             dither: if card.flags & CARD_OVERLAY != 0 && view_per_pixel == scale {
                 let n = |at: f32| (f64::from(at) / view_per_pixel - 0.5).ceil() as i64;
@@ -548,7 +496,6 @@ fn place_with(
             } else {
                 0
             },
-            snap,
         })
     };
 
@@ -689,9 +636,7 @@ fn power_of_two(n: i32) -> Option<f64> {
 /// behind the surface) and what the columns before it came to (index 0 where only the backing is)
 #[derive(Clone, Copy, Default)]
 struct Pixel {
-    // Twice the fixed-point push (bounded by MAX_PUSH_FIXED), plus one if this
-    // column has anchored terrain here. Keep the full depth precision and 16-byte pixel.
-    column_depth: i32,
+    column_push: i32,
     park_push: i32,
     veil_push: i32, // the nearest blended card's (`VEIL_MARGIN`); its map and column are in `Veil`
     column: u16,
@@ -789,10 +734,9 @@ struct Band<'a> {
 impl Band<'_> {
     // A new column takes over from the columns before it where it ended nearer
     fn end_column(&mut self, i: usize) {
-        let push = self.pixels[i].column_depth >> 1;
-        if self.pixels[i].column != 0 && push <= self.pixels[i].park_push {
+        if self.pixels[i].column != 0 && self.pixels[i].column_push <= self.pixels[i].park_push {
             self.pixels[i].park_index = self.pixels[i].column_index;
-            self.pixels[i].park_push = push;
+            self.pixels[i].park_push = self.pixels[i].column_push;
         }
     }
 
@@ -857,32 +801,7 @@ impl Band<'_> {
                 ) else {
                     continue;
                 };
-                let mut anchored = false;
-                let mut index = if let Some([left, top]) = placed.snap {
-                    // Level ground has no margin test to clip its transparent outline.
-                    if placed.dither == 0 && placed.edge_shift == 0 && index_at(s, t) == 0 {
-                        continue;
-                    }
-                    // Texture reads may cross a paint column within the same sprite, but
-                    // never leave the tile. At its outline use the projected sample.
-                    let (a, b) = (x - left, y - top);
-                    if (-i32::from(card.padding[0])..i32::from(card.width) + i32::from(card.padding[1])).contains(&a)
-                        && (-i32::from(card.padding[2])..i32::from(card.height) + i32::from(card.padding[3]))
-                            .contains(&b)
-                        && placed.under_shows(atlas, i64::from(a), i64::from(b))
-                    {
-                        anchored = true;
-                        atlas[(sprite_origin as i32 + a + b * ATLAS_SIZE as i32) as usize]
-                    } else if self.pixels[i].column == column && self.pixels[i].column_depth & 1 != 0 {
-                        // At a shared edge, a projected fallback texel must not briefly
-                        // cover the adjacent tile's stable texture. Still fill bare seams.
-                        continue;
-                    } else {
-                        index_at(s, t)
-                    }
-                } else {
-                    index_at(s, t)
-                };
+                let mut index = index_at(s, t);
                 if index == 0 {
                     continue;
                 }
@@ -906,7 +825,7 @@ impl Band<'_> {
                         } else {
                             self.pixels[i].park_index
                         };
-                        self.pixels[i].column_depth = self.pixels[i].park_push << 1;
+                        self.pixels[i].column_push = self.pixels[i].park_push;
                     } else if self.pixels[i].park_index != 0 && push + VEIL_MARGIN < self.pixels[i].park_push {
                         // What the columns before came to, behind it, may yet show over what its column drew: tinted
                         // too (`VEIL_MARGIN`). At rest columns don't overlap, so nothing is parked here.
@@ -919,7 +838,6 @@ impl Band<'_> {
                     if remapped != 0 {
                         self.pixels[i].column_index = remapped;
                     }
-                    self.pixels[i].column_depth &= !1;
                     if push < self.pixels[i].veil_push {
                         self.pixels[i].veil_push = push;
                         self.veils[i] = Veil {
@@ -941,7 +859,7 @@ impl Band<'_> {
                     self.pixels[i].column = column;
                 }
                 self.pixels[i].column_index = index;
-                self.pixels[i].column_depth = (push << 1) | i32::from(anchored);
+                self.pixels[i].column_push = push;
             }
         }
     }
@@ -1160,199 +1078,6 @@ mod tests {
             ..bed(1, 0)
         };
         assert_eq!(row(&[water, boat]), "9119999999999999", "in front");
-    }
-
-    #[test]
-    fn road_across_columns_is_not_cut_by_ground() {
-        // A road lies just above the land, painted after it in each column. Leaning
-        // must not let a neighbouring column's ground show through the road.
-        let mut cards = Vec::new();
-        for column in 0..2 {
-            let ground = Card {
-                depth: -90.0,
-                depth_step_x: -0.6,
-                depth_step_y: 1.25,
-                anchor: [8.0, 4.0],
-                flags: (column << CARD_COLUMN_SHIFT) | CARD_SURFACE,
-                ..card(column, (8 * column) as f32, 0.0, 0, 8, 8)
-            };
-            cards.push(ground);
-            cards.push(Card {
-                flags: column << CARD_COLUMN_SHIFT,
-                depth: ground.depth + 0.25,
-                atlas_x: 8,
-                ..ground
-            });
-        }
-        for step in -12..=12 {
-            let mut zoomed = view();
-            zoomed.eye.x = step as f32 * 0.025;
-            zoomed.eye.y = -0.03;
-            let rows = draw(&zoomed, &[(0, &[5; 8], 8), (8, &[3; 8], 8)], &cards, &[]);
-            assert!(
-                rows[2..6].iter().all(|row| &row[4..12] == "33333333"),
-                "{step}: {rows:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn irregular_snow_moves_intact_across_paint_columns() {
-        // The game's snow is not just alternating pixels. Holding parity alone can move
-        // isolated speckles or turn a two-pixel run into a hole as the eye moves.
-        let mut cards = Vec::new();
-        for column in 0..2 {
-            let x = column * 8;
-            let ground = Card {
-                depth: -90.0,
-                depth_step_y: 2.0,
-                anchor: [8.0, 4.0],
-                flags: (column << CARD_COLUMN_SHIFT) | CARD_SURFACE | CARD_GROUND,
-                ..card(column, x as f32, 0.0, x as u16, 8, 8)
-            };
-            cards.push(ground);
-            cards.push(Card {
-                flags: ground.flags | CARD_OVERLAY,
-                atlas_x: 16 + x as u16,
-                padding: [x as u16, 8 - x as u16, 0, 0],
-                under: crate::geometry::Under {
-                    view_x: -(x as i32),
-                    width: 16,
-                    height: 8,
-                    ..Default::default()
-                },
-                ..ground
-            });
-        }
-        let snow = [0, 7, 0, 0, 7, 7, 0, 7, 7, 0, 7, 0, 0, 7, 0, 0];
-        for step in -12..=12 {
-            let mut zoomed = view();
-            zoomed.eye.x = step as f32 * 0.025;
-            let rows = draw(&zoomed, &[(0, &[5; 16], 8), (16, &snow, 8)], &cards, &[]);
-            // The outline follows the projection, but the interior moves as one pattern.
-            let pattern = "5755775775755755";
-            assert!(
-                (-4i32..=4).step_by(2).any(|shift| {
-                    let start = (4 - shift) as usize;
-                    rows.iter().all(|row| row[4..12] == pattern[start..start + 8])
-                }),
-                "{step}: {rows:?}"
-            );
-        }
-    }
-
-    // Reduced from a frozen OpenLoco lean. At frames 40, 41, 42 the eye moves steadily,
-    // yet (430, 355) shows snow, grass, snow. Keep the slope and eye positions, not the
-    // game's art. Look only at the middle 24×24, well away from the diamond's edges.
-    fn snow_patch(column_width: u16, eye: Eye) -> [u8; 24 * 24] {
-        let mut atlas = vec![0; ATLAS_SIZE as usize * 64];
-        for (y, row) in atlas.chunks_mut(ATLAS_SIZE as usize).enumerate() {
-            for x in 0..64usize {
-                if x.abs_diff(32) + y.abs_diff(32) < 32 {
-                    // Ground visible through a hole must move with the snow, too.
-                    row[x] = 5 + ((x + 2 * y) % 3 == 0) as u8;
-                    // A mix of isolated gaps and runs, varying along both axes.
-                    if (3 * x + 5 * y + x * y) % 11 < 7 {
-                        row[64 + x] = 7;
-                    }
-                }
-            }
-        }
-        let mut cards = Vec::new();
-        for x in (0..64u16).step_by(column_width.into()) {
-            // The original tile starts at (400, 315). Translate the plane to tile-local coordinates.
-            let ground = Card {
-                depth: 19.8 + 315.0 / 6f32.sqrt(),
-                depth_step_y: 1.0 / 6f32.sqrt(),
-                anchor: [32.0, 32.0],
-                flags: (u32::from(x / column_width) << CARD_COLUMN_SHIFT) | CARD_SURFACE | CARD_GROUND,
-                padding: [x, 64 - x - column_width, 0, 0],
-                ..card(0, f32::from(x), 0.0, x, column_width, 64)
-            };
-            cards.push(ground);
-            cards.push(Card {
-                flags: ground.flags | CARD_OVERLAY,
-                atlas_x: 64 + x,
-                under: crate::geometry::Under {
-                    view_x: -i32::from(x),
-                    width: 64,
-                    height: 64,
-                    ..Default::default()
-                },
-                ..ground
-            });
-        }
-        let scene = Scene {
-            atlas: &atlas,
-            atlas_changed: 0..64,
-            cards: &cards,
-            remaps: &[],
-            view_per_pixel: 1.0,
-            sprite_scale: 1,
-        };
-        let target = Target {
-            viewport_x: 400,
-            viewport_y: 315,
-            width: 64,
-            height: 64,
-            frame_width: 719,
-            frame_height: 473,
-            ..Default::default()
-        };
-        let mut pixels = [0; 64 * 64];
-        ReferenceRenderer::default().draw(&scene, &target, eye, &mut pixels, 64);
-        std::array::from_fn(|i| pixels[(20 + i / 24) * 64 + 20 + i % 24])
-    }
-
-    fn snow_lean() -> [Eye; 3] {
-        [
-            (0.06237854, -0.02792794),
-            (0.07262598, -0.03262564),
-            (0.08283877, -0.03734887),
-        ]
-        .map(|(x, y)| Eye { x, y, z: 0.0 })
-    }
-
-    #[test]
-    fn snow_lean_controls() {
-        let rest = snow_patch(64, Eye::default());
-        assert!(rest.contains(&5) && rest.contains(&7));
-        assert_eq!(rest, snow_patch(32, Eye::default()));
-        let [before, during, after] = snow_lean().map(|eye| snow_patch(64, eye));
-        assert_ne!(before, rest, "lean must move the pattern");
-        assert!(before.contains(&5) && before.contains(&7));
-        assert_eq!(before, during);
-        assert_eq!(during, after);
-    }
-
-    #[test]
-    fn snow_gaps_do_not_flash_during_lean() {
-        // Compare at the SAME eye. The intact sprite can move freely, but cutting it
-        // into paint columns must never open or close a hole. Check the recorded
-        // triplet and sweep both directions so shifting the flash a frame won't pass.
-        let sweep = (-45..=45).map(|step| Eye {
-            x: step as f32 * 0.005,
-            y: step as f32 * -0.0025,
-            z: 0.0,
-        });
-        let mut mismatches = 0;
-        for eye in snow_lean().into_iter().chain(sweep) {
-            let whole = snow_patch(64, eye);
-            let split = snow_patch(32, eye);
-            for (i, (expected, actual)) in whole.into_iter().zip(split).enumerate() {
-                if expected != actual {
-                    if mismatches < 5 {
-                        let (x, y) = (420 + i % 24, 335 + i / 24);
-                        eprintln!("{eye:?} ({x}, {y}): whole {expected}, split {actual} (5/6 grass, 7 snow)");
-                    }
-                    mismatches += 1;
-                }
-            }
-        }
-        assert_eq!(
-            mismatches, 0,
-            "snow pixels differing solely because of a paint column cut"
-        );
     }
 
     #[test]
@@ -1710,7 +1435,7 @@ pub(crate) mod random {
                 owned.cards[n].flags |= CARD_GROUND;
                 if n > 0 && rng.below(2) == 0 {
                     let ground = owned.cards[n - 1];
-                    owned.cards[n].flags |= CARD_SURFACE | CARD_OVERLAY;
+                    owned.cards[n].flags |= CARD_OVERLAY;
                     owned.cards[n].under = crate::geometry::Under {
                         atlas_x: ground.atlas_x,
                         atlas_y: ground.atlas_y,
@@ -1780,13 +1505,7 @@ pub(crate) mod random {
                 remap_size: 0,
                 fold: [0; 3],
                 under: Default::default(),
-                anchor: [0.0; 2],
-                padding: [0; 4],
             };
-            card.anchor = [
-                card.view_x + f32::from(w) * sprite_scale as f32 / 2.0,
-                card.view_y + f32::from(h) * sprite_scale as f32 / 2.0,
-            ];
             // Some halves of folded ground tiles, with the fold across the sprite
             if rng.below(4) == 0 {
                 let (a, b) = (rng.below(257) as i32 - 128, rng.below(257) as i32 - 128);
@@ -1808,6 +1527,10 @@ pub(crate) mod random {
             // Half the ground's, which veils tint within their column too
             if cards.len() % 2 == 0 {
                 card.flags |= CARD_SURFACE;
+            }
+            // Some dithered overlays
+            if cards.len() % 5 == 1 {
+                card.flags |= CARD_OVERLAY;
             }
             cards.push(card);
         }

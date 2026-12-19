@@ -17,15 +17,13 @@ struct Placed {
     push_y: i32,
     atlas_origin: u32, // the sprite's top-left, as an index into the atlas
     size: u32,         // width | height << 16
-    column: u32,       // the column + 1 | BLENDED | BLEND_SOURCE | NARROW | GROUND | SURFACE | UNDER | DITHER | DITHER_ODD | SNAP
+    column: u32,       // the column + 1 | BLENDED | BLEND_SOURCE | NARROW | GROUND | SURFACE | UNDER | DITHER...
     remap: u32,
     remap_size: u32,
     under_origin: u32, // an overlay's tile's ground sprite (reference.rs `Placed::under_origin`)
     under_size: u32,
     under_x: i32,
     under_y: i32,
-    snap_x: i32,       // the sprite's top-left moved whole pixels (reference.rs `Placed::snap`)
-    snap_y: i32,
 }
 
 struct Params {
@@ -48,7 +46,6 @@ const SURFACE: u32 = 0x100000u;
 const UNDER: u32 = 0x200000u;
 const DITHER: u32 = 0x400000u;     // reference.rs `Placed::dither`, and its parity
 const DITHER_ODD: u32 = 0x800000u;
-const SNAP: u32 = 0x1000000u;
 const VEIL_MARGIN: i32 = 256; // reference.rs VEIL_MARGIN
 const OFF: vec2<i32> = vec2<i32>(-1, -1);
 
@@ -277,9 +274,6 @@ fn pick(card: Placed, c: vec4<i32>, x: i32, y: i32, ways: vec3<i32>) -> vec2<i32
         return c.xy;
     }
     if (card.column & UNDER) != 0u && inside(card, c.x, c.y) && under_shows(card, c.x, c.y) {
-        if (card.column & SNAP) != 0u {
-            return c.xy;
-        }
         return OFF;
     }
     let dither = (card.column & DITHER) != 0u;
@@ -288,14 +282,6 @@ fn pick(card: Placed, c: vec4<i32>, x: i32, y: i32, ways: vec3<i32>) -> vec2<i32
         // on it, else beside, the margin's way then towards the nearer edge; their holes are holes
         if c.z == 0 && c.w == 0 {
             return OFF;
-        }
-        // Use the ground's margin when the locked texture is on the tile.
-        if (card.column & SNAP) != 0u && under_shows(card, x - card.snap_x, y - card.snap_y) {
-            let a = c.x + c.z;
-            let b = c.y + c.w;
-            if inside(card, a, c.y) && under_shows(card, a, c.y) { return vec2<i32>(a, c.y); }
-            if inside(card, c.x, b) && under_shows(card, c.x, b) { return vec2<i32>(c.x, b); }
-            if inside(card, a, b) && under_shows(card, a, b) { return vec2<i32>(a, b); }
         }
         let ms = select(ways.x, c.z, c.z != 0);
         let mt = select(ways.y, c.w, c.w != 0);
@@ -438,34 +424,16 @@ struct Pixel {
     veil_push: i32, // the nearest blended card's (reference.rs VEIL_MARGIN), its map and column
     veil_map: u32,
     veil_column: u32,
-    anchored: bool,
 }
 
 // A card at pixel x of the row, st the sprite pixel there (or OFF)
-fn visit(p: ptr<function, Pixel>, card: Placed, x: i32, y: i32, st: vec2<i32>) {
+fn visit(p: ptr<function, Pixel>, card: Placed, x: i32, st: vec2<i32>) {
     if x < card.left || x >= card.right || st.x < 0 {
         return;
     }
     let s = st.x;
     let t = st.y;
-    var texel = st;
-    var anchored = false;
-    if (card.column & SNAP) != 0u {
-        if (card.column & (DITHER | GROUND)) == 0u && atlas_index(card.atlas_origin + u32(t) * ATLAS_SIZE + u32(s)) == 0u {
-            return;
-        }
-        // Packed texture padding: left/top, right/bottom.
-        let a = x - card.snap_x;
-        let b = y - card.snap_y;
-        if a >= -i32(card.remap & 0xFFFFu) && a < i32((card.size & 0xFFFFu) + (card.remap_size & 0xFFFFu))
-            && b >= -i32(card.remap >> 16u) && b < i32((card.size >> 16u) + (card.remap_size >> 16u)) && under_shows(card, a, b) {
-            texel = vec2<i32>(a, b);
-            anchored = true;
-        } else if (*p).column == (card.column & COLUMN_MASK) && (*p).anchored {
-            return;
-        }
-    }
-    var index = atlas_index(u32(i32(card.atlas_origin) + texel.x + texel.y * i32(ATLAS_SIZE)));
+    var index = atlas_index(card.atlas_origin + u32(t) * ATLAS_SIZE + u32(s));
     if index == 0u {
         return;
     }
@@ -504,7 +472,6 @@ fn visit(p: ptr<function, Pixel>, card: Placed, x: i32, y: i32, st: vec2<i32>) {
         if remapped != 0u {
             (*p).column_index = remapped;
         }
-        (*p).anchored = false;
         if push < (*p).veil_push {
             (*p).veil_push = push;
             (*p).veil_map = card.remap + map;
@@ -528,7 +495,6 @@ fn visit(p: ptr<function, Pixel>, card: Placed, x: i32, y: i32, st: vec2<i32>) {
     }
     (*p).column_index = index;
     (*p).column_push = push;
-    (*p).anchored = anchored;
 }
 
 fn resolve(p: Pixel) -> u32 {
@@ -550,7 +516,7 @@ fn draw(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gro
     let x = i32(id.x * 4u);
     let y = i32(id.y);
 
-    let start = Pixel(0u, 0u, 0, 0u, params.max_push, params.max_push, 0u, 0u, false);
+    let start = Pixel(0u, 0u, 0, 0u, params.max_push, params.max_push, 0u, 0u);
     var p0 = start;
     var p1 = start;
     var p2 = start;
@@ -619,10 +585,10 @@ fn draw(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gro
                 st3 = plain64_at(card, x + 3, y, u3, v3, w3);
             }
         }
-        visit(&p0, card, x, y, st0);
-        visit(&p1, card, x + 1, y, st1);
-        visit(&p2, card, x + 2, y, st2);
-        visit(&p3, card, x + 3, y, st3);
+        visit(&p0, card, x, st0);
+        visit(&p1, card, x + 1, st1);
+        visit(&p2, card, x + 2, st2);
+        visit(&p3, card, x + 3, st3);
     }
 
     frame[id.y * params.pitch_words + id.x] =

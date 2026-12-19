@@ -1,7 +1,7 @@
 //! The GPU behind the renderer: one headless `wgpu` device (Vulkan or DX12 on PC, Metal on macOS) and the compute
 //! work that runs on it. Nothing here presents to a window: frames come back as palette indices (ARCHITECTURE.md).
 
-pub(crate) mod scene;
+mod scene;
 
 pub(crate) use scene::SceneRenderer;
 
