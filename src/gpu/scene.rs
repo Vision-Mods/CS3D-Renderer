@@ -406,7 +406,7 @@ fn encode_card(scene: &Scene, p: &Placed, out: &mut [u8; PLACED_SIZE]) {
     {
         *word = c.to_le_bytes();
     }
-    let column = ((card.flags >> COLUMN_SHIFT) + 1).min(0x7FFF);
+    let column = ((card.flags >> COLUMN_SHIFT) + 1).min(0xFFFF);
     let flags = if card.flags & BLENDED != 0 { 0x10000 } else { 0 }
         | if card.flags & BLEND_SOURCE != 0 { 0x20000 } else { 0 }
         | if p.narrow { 0x40000 } else { 0 }
@@ -428,8 +428,17 @@ fn encode_card(scene: &Scene, p: &Placed, out: &mut [u8; PLACED_SIZE]) {
         (u32::from(card.atlas_y) * ATLAS_SIZE + u32::from(card.atlas_x)) as i32,
         (u32::from(card.width) | u32::from(card.height) << 16) as i32,
         (column | flags) as i32,
-        card.remap as i32,
-        card.remap_size as i32,
+        // Snapped overlays are never blended; reuse the remap slots for the texture extent.
+        if p.snap.is_some() {
+            i32::from(card.padding[0])
+        } else {
+            card.remap as i32
+        },
+        if p.snap.is_some() {
+            i32::from(card.padding[1])
+        } else {
+            card.remap_size as i32
+        },
         p.under_origin as i32,
         p.under_size as i32,
         p.under_offset[0],

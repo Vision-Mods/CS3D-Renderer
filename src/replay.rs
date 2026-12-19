@@ -8,7 +8,7 @@ use crate::reference::{Scene, Target};
 use std::io::{self, Write};
 use std::path::Path;
 
-const CARD_BYTES: usize = 76;
+const CARD_BYTES: usize = 80;
 
 fn bytes(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(&(data.len() as u64).to_le_bytes());
@@ -59,6 +59,9 @@ pub fn save_scene(dir: &Path, scene: &Scene, view: &Target, palette: &[u8; 1024]
         }
         for f in card.anchor {
             out.extend_from_slice(&f.to_le_bytes());
+        }
+        for n in card.padding {
+            out.extend_from_slice(&n.to_le_bytes());
         }
     }
     std::fs::write(dir.join("scene"), out)
@@ -151,6 +154,7 @@ mod tests {
                     view_y: r.i32(),
                 },
                 anchor: [r.f32(), r.f32()],
+                padding: [r.u16(), r.u16()],
             })
             .collect();
         let eyes = fs::read_to_string(dir.join("eyes"))?;

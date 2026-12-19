@@ -29,8 +29,6 @@ pub const GROUND: u32 = 0x8;
 /// as the ground does, and the ground under them showed through as seams (in the snow). Moved whole pixels
 /// (`reference::Placed::snap`), its ground says where its holes are, on level tiles too.
 pub const OVERLAY: u32 = 0x10;
-/// A surface other than the tile top, such as a cliff wall. Keep its perspective.
-pub const SIDE: u32 = 0x20;
 pub const COLUMN_SHIFT: u32 = 8;
 
 /// An image as the game painted it, cropped to its paint column, with its sprite in the atlas
@@ -51,6 +49,9 @@ pub struct Image {
     pub tile_y: i32,
     pub corner_heights: [i32; 4],
     pub base_height: i32,
+    /// Original sprite columns outside the painted slice, left and right.
+    pub padding: [u16; 2],
+    pub zoom: u32,
 }
 
 /// Where the game's viewport looks
@@ -98,6 +99,7 @@ pub struct Card {
     /// Tile centre in view units. All paint columns and overlays use the same point, on the
     /// shared diagonal for folded tiles, to round lateral motion (`reference::Placed::snap`).
     pub anchor: [f32; 2],
+    pub padding: [u16; 2],
 }
 
 /// An overlay's tile's ground sprite (`Card::under`): where it is in the atlas and how far right and down of the
@@ -124,11 +126,11 @@ fn ground_under(images: &[Image], at: usize) -> Under {
         return Under::default();
     }
     Under {
-        atlas_x: ground.atlas_x,
+        atlas_x: ground.atlas_x - ground.padding[0],
         atlas_y: ground.atlas_y,
-        width: ground.width,
+        width: ground.width + ground.padding[0] + ground.padding[1],
         height: ground.height,
-        view_x: ground.view_x - image.view_x,
+        view_x: ground.view_x - image.view_x - (i32::from(ground.padding[0]) << ground.zoom),
         view_y: ground.view_y - image.view_y,
     }
 }
@@ -288,12 +290,8 @@ impl Placer {
                 atlas_y: image.atlas_y,
                 width: image.width,
                 height: image.height,
+                padding: image.padding,
                 flags: image.flags
-                    | if image.flags & SURFACE != 0 && !on_tile_slope(image) {
-                        SIDE
-                    } else {
-                        0
-                    }
                     | if sloped(image) && (image.flags & OVERLAY == 0 || under.width > 0) {
                         GROUND
                     } else {

@@ -804,6 +804,8 @@ fn crop<P: Painted>(
         atlas_y: (i32::from(sprite.atlas_y) + from_y - top) as u16,
         width: (to - from) as u16,
         height: (to_y - from_y) as u16,
+        padding: [(from - left) as u16, (left + sprite.width - to) as u16],
+        zoom,
         bounds_min,
         bounds_max,
         flags: (column << COLUMN_SHIFT) | sprite.flags,
