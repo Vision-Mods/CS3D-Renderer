@@ -85,6 +85,10 @@ pub(crate) trait Painted {
     fn bounds(&self) -> ([i32; 3], [i32; 3]);
     /// The ground: its tile and base height
     fn surface(&self) -> Option<(i32, i32, i32)>;
+    /// A known deck over a tile, with its own heights rather than the land's.
+    fn deck(&self, _rotation: u32, _zoom: u32, _offset: [i32; 2], _size: [i32; 2]) -> Option<(i32, i32, [i32; 4])> {
+        None
+    }
 }
 
 /// A paint column, in view coordinates, with its images in the order drawn
@@ -409,6 +413,7 @@ impl Renderer {
     // What the parallel pass reads
     fn kept(&self) -> Kept<'_> {
         Kept {
+            rotation: self.rotation.unwrap_or_default(),
             sprites: &self.sprites,
             slopes: &self.slopes,
             extents: &self.extents,
@@ -429,7 +434,15 @@ impl Renderer {
         let (image_id, mask) = painted.image();
         let (x, y) = painted.position();
         let sprite = self.sprite(game, image_id, mask, zoom, x, y)?;
-        let mut image = crop(painted, &sprite, &self.extents, column, bounds, zoom)?;
+        let mut image = crop(
+            painted,
+            &sprite,
+            &self.extents,
+            column,
+            bounds,
+            zoom,
+            self.rotation.unwrap_or_default(),
+        )?;
         if on_tile_slope(&image) {
             for (height, corner) in image.corner_heights.iter_mut().zip(TILE_CORNERS) {
                 let asked = game.land_height(image.tile_x + corner[0], image.tile_y + corner[1]);
@@ -721,6 +734,7 @@ impl Sight {
 
 /// The sprites and slopes kept so far, which the parallel pass reads
 struct Kept<'a> {
+    rotation: u32,
     sprites: &'a HashMap<SpriteAt, Option<Sprite>, BuildHasherDefault<FastHasher>>,
     slopes: &'a HashMap<(u64, u64), Option<[i32; 4]>, BuildHasherDefault<FastHasher>>,
     extents: &'a [Extent],
@@ -739,7 +753,7 @@ impl Kept<'_> {
         if sprite.drawn.is_some_and(|drawn| drawn != self.frame) {
             return Err(());
         }
-        let Some(mut image) = crop(painted, &sprite, self.extents, column, bounds, zoom) else {
+        let Some(mut image) = crop(painted, &sprite, self.extents, column, bounds, zoom, self.rotation) else {
             return Ok(None);
         };
         if on_tile_slope(&image) {
@@ -771,6 +785,7 @@ fn crop<P: Painted>(
     column: u32,
     bounds: &Column<P>,
     zoom: u32,
+    rotation: u32,
 ) -> Option<Image> {
     let (x, y) = painted.position();
     let (left, top) = ((x >> zoom) + sprite.x_offset, (y >> zoom) + sprite.y_offset);
@@ -781,14 +796,17 @@ fn crop<P: Painted>(
     if from >= to {
         return None;
     }
-    // Only the columns, and rows, with something on them
+    // Keep the full texture extent in padding, not in the rasterized rectangle.
+    // A lean can read the rows of the same sprite in the next paint column.
     let extents = &extents[sprite.extents as usize..][(from - left) as usize..(to - left) as usize];
     let first = extents.iter().position(|e| e[0] < e[1])?;
+    let (bounds_min, bounds_max) = painted.bounds();
+    let surface = painted.surface();
     let last = extents.iter().rposition(|e| e[0] < e[1])?;
-    let (from, to) = (from + first as i32, from + last as i32 + 1);
     let (shows_from, shows_to) = extents[first..=last]
         .iter()
         .fold((u16::MAX, 0), |(a, b), e| (a.min(e[0]), b.max(e[1])));
+    let (from, to) = (from + first as i32, from + last as i32 + 1);
     let (from_y, to_y) = (
         (top + i32::from(shows_from)).max(bounds.top >> zoom),
         (top + i32::from(shows_to)).min(bounds.bottom >> zoom),
@@ -796,7 +814,6 @@ fn crop<P: Painted>(
     if from_y >= to_y {
         return None;
     }
-    let (bounds_min, bounds_max) = painted.bounds();
     let mut image = Image {
         view_x: from << zoom,
         view_y: from_y << zoom,
@@ -804,7 +821,12 @@ fn crop<P: Painted>(
         atlas_y: (i32::from(sprite.atlas_y) + from_y - top) as u16,
         width: (to - from) as u16,
         height: (to_y - from_y) as u16,
-        padding: [(from - left) as u16, (left + sprite.width - to) as u16],
+        padding: [
+            (from - left) as u16,
+            (left + sprite.width - to) as u16,
+            (from_y - top) as u16,
+            (top + sprite.height - to_y) as u16,
+        ],
         zoom,
         bounds_min,
         bounds_max,
@@ -813,11 +835,21 @@ fn crop<P: Painted>(
         remap_size: sprite.remap_size,
         ..Image::default()
     };
-    if let Some((tile_x, tile_y, base_height)) = painted.surface() {
+    if let Some((tile_x, tile_y, base_height)) = surface {
         image.flags |= SURFACE;
         image.tile_x = tile_x;
         image.tile_y = tile_y;
         image.base_height = base_height;
+    } else if let Some((tile_x, tile_y, heights)) = painted.deck(
+        rotation,
+        zoom,
+        [sprite.x_offset, sprite.y_offset],
+        [sprite.width, sprite.height],
+    ) {
+        image.flags |= crate::geometry::DECK;
+        image.tile_x = tile_x;
+        image.tile_y = tile_y;
+        image.corner_heights = heights;
     }
     Some(image)
 }
@@ -901,14 +933,14 @@ mod tests {
             bottom: 100,
             images: &[] as &[At],
         };
-        let image = crop(&At(10, 20), &sprite, &extents, 0, &column(-100, 100), 0).unwrap();
+        let image = crop(&At(10, 20), &sprite, &extents, 0, &column(-100, 100), 0, 0).unwrap();
         assert_eq!((image.view_x, image.view_y, image.width, image.height), (11, 21, 2, 4));
         assert_eq!((image.atlas_x, image.atlas_y), (102, 51));
         // Its column takes one of the two
-        let image = crop(&At(10, 20), &sprite, &extents, 0, &column(12, 100), 0).unwrap();
+        let image = crop(&At(10, 20), &sprite, &extents, 0, &column(12, 100), 0, 0).unwrap();
         assert_eq!((image.view_x, image.view_y, image.width, image.height), (12, 22, 1, 3));
         assert!(
-            crop(&At(10, 20), &sprite, &extents, 0, &column(-100, 11), 0).is_none(),
+            crop(&At(10, 20), &sprite, &extents, 0, &column(-100, 11), 0, 0).is_none(),
             "nothing shows there"
         );
     }

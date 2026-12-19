@@ -430,12 +430,12 @@ fn encode_card(scene: &Scene, p: &Placed, out: &mut [u8; PLACED_SIZE]) {
         (column | flags) as i32,
         // Snapped overlays are never blended; reuse the remap slots for the texture extent.
         if p.snap.is_some() {
-            i32::from(card.padding[0])
+            i32::from(card.padding[0]) | i32::from(card.padding[2]) << 16
         } else {
             card.remap as i32
         },
         if p.snap.is_some() {
-            i32::from(card.padding[1])
+            i32::from(card.padding[1]) | i32::from(card.padding[3]) << 16
         } else {
             card.remap_size as i32
         },

@@ -833,10 +833,11 @@ impl Band<'_> {
                     // never leave the tile. At its outline use the projected sample.
                     let (a, b) = (x - left, y - top);
                     if (-i32::from(card.padding[0])..i32::from(card.width) + i32::from(card.padding[1])).contains(&a)
-                        && (0..i32::from(card.height)).contains(&b)
+                        && (-i32::from(card.padding[2])..i32::from(card.height) + i32::from(card.padding[3]))
+                            .contains(&b)
                         && placed.under_shows(atlas, i64::from(a), i64::from(b))
                     {
-                        atlas[(sprite_origin as i32 + a) as usize + b as usize * ATLAS_SIZE as usize]
+                        atlas[(sprite_origin as i32 + a + b * ATLAS_SIZE as i32) as usize]
                     } else {
                         index_at(s, t)
                     }
@@ -1173,7 +1174,7 @@ mod tests {
             cards.push(Card {
                 flags: ground.flags | CARD_OVERLAY,
                 atlas_x: 16 + x as u16,
-                padding: [x as u16, 8 - x as u16],
+                padding: [x as u16, 8 - x as u16, 0, 0],
                 under: crate::geometry::Under {
                     view_x: -(x as i32),
                     width: 16,
@@ -1626,7 +1627,7 @@ pub(crate) mod random {
                 fold: [0; 3],
                 under: Default::default(),
                 anchor: [0.0; 2],
-                padding: [0; 2],
+                padding: [0; 4],
             };
             card.anchor = [
                 card.view_x + f32::from(w) * sprite_scale as f32 / 2.0,

@@ -8,7 +8,7 @@ use crate::reference::{Scene, Target};
 use std::io::{self, Write};
 use std::path::Path;
 
-const CARD_BYTES: usize = 80;
+const CARD_BYTES: usize = 84;
 
 fn bytes(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(&(data.len() as u64).to_le_bytes());
@@ -154,7 +154,7 @@ mod tests {
                     view_y: r.i32(),
                 },
                 anchor: [r.f32(), r.f32()],
-                padding: [r.u16(), r.u16()],
+                padding: [r.u16(), r.u16(), r.u16(), r.u16()],
             })
             .collect();
         let eyes = fs::read_to_string(dir.join("eyes"))?;

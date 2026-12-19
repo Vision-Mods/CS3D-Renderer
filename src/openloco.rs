@@ -8,6 +8,8 @@ use std::ffi::{c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
 
+mod road;
+
 // ---------- The API, mirrored: keep identical to RendererPluginApi.h ----------
 
 pub const API_VERSION: u32 = 1;
@@ -219,6 +221,9 @@ impl Painted for PaintedImage {
     }
     fn surface(&self) -> Option<(i32, i32, i32)> {
         (self.flags & PAINTED_SURFACE != 0).then_some((self.tile_x, self.tile_y, self.base_height))
+    }
+    fn deck(&self, rotation: u32, zoom: u32, offset: [i32; 2], size: [i32; 2]) -> Option<(i32, i32, [i32; 4])> {
+        road::deck(self, rotation, zoom, offset, size)
     }
 }
 

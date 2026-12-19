@@ -441,15 +441,15 @@ fn visit(p: ptr<function, Pixel>, card: Placed, x: i32, y: i32, st: vec2<i32>) {
     let t = st.y;
     var texel = st;
     if (card.column & SNAP) != 0u {
-        // The remap slots of an unblended overlay hold the sprite columns on either side.
+        // Packed texture padding: left/top, right/bottom.
         let a = x - card.snap_x;
         let b = y - card.snap_y;
-        if a >= -i32(card.remap) && a < i32((card.size & 0xFFFFu) + card.remap_size)
-            && b >= 0 && b < i32(card.size >> 16u) && under_shows(card, a, b) {
+        if a >= -i32(card.remap & 0xFFFFu) && a < i32((card.size & 0xFFFFu) + (card.remap_size & 0xFFFFu))
+            && b >= -i32(card.remap >> 16u) && b < i32((card.size >> 16u) + (card.remap_size >> 16u)) && under_shows(card, a, b) {
             texel = vec2<i32>(a, b);
         }
     }
-    var index = atlas_index(u32(i32(card.atlas_origin) + texel.x) + u32(texel.y) * ATLAS_SIZE);
+    var index = atlas_index(u32(i32(card.atlas_origin) + texel.x + texel.y * i32(ATLAS_SIZE)));
     if index == 0u {
         return;
     }
