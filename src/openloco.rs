@@ -220,11 +220,6 @@ impl Painted for PaintedImage {
     fn surface(&self) -> Option<(i32, i32, i32)> {
         (self.flags & PAINTED_SURFACE != 0).then_some((self.tile_x, self.tile_y, self.base_height))
     }
-    fn is_snow(&self) -> bool {
-        // OpenLoco ImageIds::snowMaskCoverage1Slope0 through snowMaskCoverage4Slope18.
-        // Full coverage is already a ground sprite. The snow object's own image IDs vary.
-        self.flags & PAINTED_SURFACE != 0 && (3822..=3897).contains(&self.mask)
-    }
 }
 
 struct Instance {

@@ -55,21 +55,6 @@ impl Atlas {
         &mut self.pixels[start..]
     }
 
-    /// Copy a sprite onto a newly placed one, leaving the earlier layers where transparent.
-    pub fn overlay(&mut self, from: (u16, u16), to: (u16, u16), width: i32, height: i32) {
-        let start = |(x, y)| usize::from(y) * ATLAS_SIZE as usize + usize::from(x);
-        let (src, dst) = (start(from), start(to));
-        for row in 0..height as usize {
-            let offset = row * ATLAS_SIZE as usize;
-            for x in offset..offset + width as usize {
-                let index = self.pixels[src + x];
-                if index != 0 {
-                    self.pixels[dst + x] = index;
-                }
-            }
-        }
-    }
-
     /// A placed sprite's room cleared again, to be drawn anew (its rows count as placed)
     pub fn redraw(&mut self, x: u16, y: u16, width: i32, height: i32) -> &mut [u8] {
         let (x, y) = (u32::from(x), u32::from(y));
