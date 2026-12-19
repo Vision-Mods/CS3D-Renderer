@@ -34,7 +34,6 @@ struct Params {
     max_push: i32,
     pitch_words: u32, // a row of the frame, in words
     edge_shift: u32,  // the margin (reference.rs `edge_shift`)
-    tagged: u32,
 }
 
 const ATLAS_SIZE: u32 = 8192u;
@@ -47,7 +46,6 @@ const SURFACE: u32 = 0x100000u;
 const UNDER: u32 = 0x200000u;
 const DITHER: u32 = 0x400000u;     // reference.rs `Placed::dither`, and its parity
 const DITHER_ODD: u32 = 0x800000u;
-const TERRAIN: u32 = 0x1000000u;
 const VEIL_MARGIN: i32 = 256; // reference.rs VEIL_MARGIN
 const OFF: vec2<i32> = vec2<i32>(-1, -1);
 
@@ -465,12 +463,12 @@ fn visit(p: ptr<function, Pixel>, card: Placed, x: i32, st: vec2<i32>) {
             }
             (*p).column_push = (*p).park_push;
         } else if (*p).park_index != 0u && push + VEIL_MARGIN < (*p).park_push {
-            let parked = remap_index(card.remap + map + ((*p).park_index & 255u));
+            let parked = remap_index(card.remap + map + (*p).park_index);
             if parked != 0u {
                 (*p).park_index = parked;
             }
         }
-        let remapped = remap_index(card.remap + map + ((*p).column_index & 255u));
+        let remapped = remap_index(card.remap + map + (*p).column_index);
         if remapped != 0u {
             (*p).column_index = remapped;
         }
@@ -482,12 +480,10 @@ fn visit(p: ptr<function, Pixel>, card: Placed, x: i32, st: vec2<i32>) {
         return;
     }
 
-    var tag = select(0u, 256u, (card.column & TERRAIN) != 0u);
     if push > (*p).veil_push + VEIL_MARGIN && ((*p).veil_column != card_column || (card.column & SURFACE) != 0u) {
         let veiled = remap_index((*p).veil_map + index);
         if veiled != 0u {
             index = veiled;
-            tag = 0u;
         }
     }
     if (*p).column != card_column {
@@ -497,7 +493,7 @@ fn visit(p: ptr<function, Pixel>, card: Placed, x: i32, st: vec2<i32>) {
         }
         (*p).column = card_column;
     }
-    (*p).column_index = index | tag;
+    (*p).column_index = index;
     (*p).column_push = push;
 }
 
@@ -595,11 +591,6 @@ fn draw(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gro
         visit(&p3, card, x + 3, st3);
     }
 
-    let at = id.y * params.pitch_words + id.x;
-    if params.tagged != 0u {
-        frame[2u * at] = resolve(p0) | resolve(p1) << 16u;
-        frame[2u * at + 1u] = resolve(p2) | resolve(p3) << 16u;
-    } else {
-        frame[at] = (resolve(p0) & 255u) | (resolve(p1) & 255u) << 8u | (resolve(p2) & 255u) << 16u | resolve(p3) << 24u;
-    }
+    frame[id.y * params.pitch_words + id.x] =
+        resolve(p0) | resolve(p1) << 8u | resolve(p2) << 16u | resolve(p3) << 24u;
 }

@@ -9,7 +9,7 @@
 use super::{Gpu, GpuError};
 use crate::atlas::ATLAS_SIZE;
 use crate::camera::Eye;
-use crate::geometry::{BLEND_SOURCE, BLENDED, COLUMN_SHIFT, GROUND, SURFACE, TERRAIN};
+use crate::geometry::{BLEND_SOURCE, BLENDED, COLUMN_SHIFT, GROUND, SURFACE};
 use crate::reference::{MAX_PUSH_FIXED, Placed, Scene, Target, edge_shift, place};
 
 const TILE: u32 = 16;
@@ -180,7 +180,6 @@ impl SceneRenderer {
 
     /// `ReferenceRenderer::draw` on the GPU, with the same arguments and output. Of the atlas it uploads only the rows
     /// `scene.atlas_changed` names: those drawn into since the last frame it drew (its copy holds the rest).
-    #[cfg(test)]
     pub fn draw(
         &mut self,
         gpu: &Gpu,
@@ -190,37 +189,14 @@ impl SceneRenderer {
         out: &mut [u8],
         pitch: usize,
     ) -> Result<(), GpuError> {
-        self.draw_into(
-            gpu,
-            scene,
-            view,
-            eye,
-            &mut crate::terrain::Output {
-                pixels: out,
-                pitch,
-                filter: None,
-            },
-        )
-    }
-
-    pub fn draw_into(
-        &mut self,
-        gpu: &Gpu,
-        scene: &Scene,
-        view: &Target,
-        eye: Eye,
-        output: &mut crate::terrain::Output<'_>,
-    ) -> Result<(), GpuError> {
         let (width, height) = (view.width, view.height);
         let pixels = u64::from(width) * u64::from(height);
         if pixels == 0 {
             return Ok(());
         }
-        // Four pixels per invocation: one word, or two when keeping the terrain tags.
+        // Each invocation writes a word of four pixels, so rows are padded to whole words
         let pitch_words = width.div_ceil(4);
-        let tagged = output.filter.is_some();
-        let stride = pitch_words as usize * if tagged { 8 } else { 4 };
-        let frame_size = stride as u64 * u64::from(height);
+        let frame_size = u64::from(pitch_words) * 4 * u64::from(height);
         let (tiles_x, tiles_y) = (width.div_ceil(TILE), height.div_ceil(TILE));
 
         // Without sprites no card shows (as in the reference)
@@ -254,7 +230,6 @@ impl SceneRenderer {
             MAX_PUSH_FIXED as u32,
             pitch_words,
             edge_shift(scene.view_per_pixel, scene.sprite_scale),
-            u32::from(tagged),
         ];
         for (word, value) in params.as_chunks_mut::<4>().0.iter_mut().zip(words_of) {
             word.copy_from_slice(&value.to_le_bytes());
@@ -328,14 +303,10 @@ impl SceneRenderer {
         }
 
         // Straight from the mapped buffer into the game's rows
-        let (width, pitch) = (width as usize, output.pitch);
+        let (width, padded) = (width as usize, pitch_words as usize * 4);
         gpu.read_with(readback, frame_size, |indices| {
-            if let Some(filter) = output.filter {
-                filter.apply(indices, stride, width, output.pixels, pitch);
-            } else {
-                for (row, line) in indices.chunks_exact(stride).take(height as usize).enumerate() {
-                    output.pixels[row * pitch..row * pitch + width].copy_from_slice(&line[..width]);
-                }
+            for (row, line) in indices.chunks_exact(padded).take(height as usize).enumerate() {
+                out[row * pitch..row * pitch + width].copy_from_slice(&line[..width]);
             }
         })?;
         Ok(())
@@ -443,8 +414,7 @@ fn encode_card(scene: &Scene, p: &Placed, out: &mut [u8; PLACED_SIZE]) {
         | if card.flags & SURFACE != 0 { 0x100000 } else { 0 }
         | if p.under_size != 0 { 0x200000 } else { 0 }
         | if p.dither != 0 { 0x400000 } else { 0 }
-        | if p.dither & 1 != 0 { 0x800000 } else { 0 }
-        | if card.flags & TERRAIN != 0 { 0x1000000 } else { 0 };
+        | if p.dither & 1 != 0 { 0x800000 } else { 0 };
     let fields = [
         p.left,
         p.top,
@@ -526,55 +496,6 @@ mod tests {
             };
             compare(&mut renderer, &gpu, &owned, &format!("seed {seed}, {width}×{height}"));
         }
-    }
-
-    #[test]
-    fn filtered_terrain_matches_across_columns_and_blends() {
-        let Some(gpu) = gpu() else { return };
-        let Some(mut renderer) = renderer(&gpu) else { return };
-        let mut owned = random::ground_scene(37, 321, 201, 1300);
-        for card in &mut owned.cards {
-            if card.flags & GROUND != 0 {
-                card.flags |= TERRAIN;
-            }
-        }
-        let mut terrain = crate::terrain::Terrain::default();
-        let eye = Eye {
-            x: 0.08,
-            ..Eye::default()
-        };
-        let filter = terrain.prepare(eye, || Some(std::array::from_fn(|n| (n / 4) as u8)));
-        let pitch = 327;
-        let mut original = vec![0xEE; pitch * 200 + 321];
-        let mut expected = original.clone();
-        let mut actual = original.clone();
-        let mut cpu = ReferenceRenderer::default();
-        cpu.draw(&owned.scene(), &owned.view, eye, &mut original, pitch);
-        cpu.draw_into(
-            &owned.scene(),
-            &owned.view,
-            eye,
-            &mut crate::terrain::Output {
-                pixels: &mut expected,
-                pitch,
-                filter,
-            },
-        );
-        renderer
-            .draw_into(
-                &gpu,
-                &owned.scene(),
-                &owned.view,
-                eye,
-                &mut crate::terrain::Output {
-                    pixels: &mut actual,
-                    pitch,
-                    filter,
-                },
-            )
-            .unwrap();
-        assert!(expected != original, "the filter changed terrain");
-        assert!(actual == expected, "GPU tags or output differ");
     }
 
     #[test]

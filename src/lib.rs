@@ -15,7 +15,6 @@ mod options;
 mod parallel;
 mod reference;
 mod renderers;
-mod terrain;
 
 const PLUGIN_ID: &std::ffi::CStr = c"cs3d.renderer";
 const PLUGIN_NAME: &std::ffi::CStr = c"CS3D Renderer";

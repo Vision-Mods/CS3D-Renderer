@@ -640,11 +640,13 @@ struct Pixel {
     park_push: i32,
     veil_push: i32, // the nearest blended card's (`VEIL_MARGIN`); its map and column are in `Veil`
     column: u16,
-    column_index: u16, // low byte: palette index; bit 8: visible land
-    park_index: u16,
+    column_index: u8,
+    park_index: u8,
 }
 
-/// A pixel's veil (`VEIL_MARGIN`), read only where one is
+const _: () = assert!(size_of::<Pixel>() == 16);
+
+/// A pixel's veil (`VEIL_MARGIN`), apart from `Pixel` so that pixels stay 16 bytes: read only where one is
 #[derive(Clone, Copy, Default)]
 struct Veil {
     map: u32,
@@ -654,7 +656,6 @@ struct Veil {
 #[derive(Default)]
 pub struct ReferenceRenderer {
     pixels: Vec<Pixel>,
-    tagged: Vec<u8>,
     veils: Vec<Veil>,
     placed: Vec<Placed>,
 }
@@ -663,21 +664,7 @@ impl ReferenceRenderer {
     /// Draws the scene for the view, seen from the eye, into `out`: `view.height` rows of `view.width` indices,
     /// `pitch` apart. The view must be valid (`context::check_view`) and `out` at least `(height - 1) * pitch + width`
     /// long.
-    #[cfg(test)]
     pub fn draw(&mut self, scene: &Scene, view: &Target, eye: Eye, out: &mut [u8], pitch: usize) {
-        self.draw_into(
-            scene,
-            view,
-            eye,
-            &mut crate::terrain::Output {
-                pixels: out,
-                pitch,
-                filter: None,
-            },
-        );
-    }
-
-    pub fn draw_into(&mut self, scene: &Scene, view: &Target, eye: Eye, output: &mut crate::terrain::Output<'_>) {
         let height = view.height as i32;
         let size = view.width as usize * view.height as usize;
         self.pixels.resize(size, Pixel::default());
@@ -703,13 +690,7 @@ impl ReferenceRenderer {
         let binned = &binned;
         let backing = view.backing;
         let width = view.width as usize;
-        let tagged = output.filter.is_some();
-        let (mut out, pitch) = if tagged {
-            self.tagged.resize(size * 2, 0);
-            (&mut self.tagged[..], 2 * width)
-        } else {
-            (&mut *output.pixels, output.pitch)
-        };
+        let mut out = out;
         let mut work = Vec::with_capacity(bands as usize);
         let veils = self.veils.chunks_mut(band_pixels);
         for ((band, pixels), veils) in self.pixels.chunks_mut(band_pixels).enumerate().zip(veils) {
@@ -728,7 +709,6 @@ impl ReferenceRenderer {
                 width,
                 pixels,
                 veils,
-                tagged,
             };
             work.push((band, drawn, band_out));
         }
@@ -736,9 +716,6 @@ impl ReferenceRenderer {
             let cards = binned.iter().map(|run| &run[band][..]);
             drawn.draw(scene, placed, cards, backing, band_out, pitch);
         });
-        if let Some(filter) = output.filter {
-            filter.apply(&self.tagged, pitch, width, output.pixels, output.pitch);
-        }
     }
 }
 
@@ -750,7 +727,6 @@ struct Band<'a> {
     top: i32,
     bottom: i32,
     width: usize,
-    tagged: bool,
     pixels: &'a mut [Pixel],
     veils: &'a mut [Veil], // where a pixel's veil_push is set
 }
@@ -788,19 +764,14 @@ impl Band<'_> {
         }
 
         for (row, line) in out.chunks_mut(pitch).enumerate() {
-            for x in 0..self.width {
+            for (x, pixel) in line[..self.width].iter_mut().enumerate() {
                 let i = row * self.width + x;
                 self.end_column(i);
-                let resolved = if self.pixels[i].park_index != 0 {
+                *pixel = if self.pixels[i].park_index != 0 {
                     self.pixels[i].park_index
                 } else {
-                    u16::from(backing)
+                    backing
                 };
-                if self.tagged {
-                    line[2 * x..2 * x + 2].copy_from_slice(&resolved.to_le_bytes());
-                } else {
-                    line[x] = resolved as u8;
-                }
             }
         }
     }
@@ -814,11 +785,6 @@ impl Band<'_> {
         let blended = card.flags & CARD_BLENDED != 0;
         let blend_source = card.flags & CARD_BLEND_SOURCE != 0;
         let surface = card.flags & CARD_SURFACE != 0;
-        let terrain = if card.flags & crate::geometry::TERRAIN != 0 {
-            256
-        } else {
-            0
-        };
         let sprite_origin = card.atlas_y as usize * ATLAS_SIZE as usize + card.atlas_x as usize;
 
         for y in y0..y1 {
@@ -855,7 +821,7 @@ impl Band<'_> {
                         }
                         self.pixels[i].column = column;
                         self.pixels[i].column_index = if self.pixels[i].park_index == 0 {
-                            u16::from(backing)
+                            backing
                         } else {
                             self.pixels[i].park_index
                         };
@@ -863,14 +829,14 @@ impl Band<'_> {
                     } else if self.pixels[i].park_index != 0 && push + VEIL_MARGIN < self.pixels[i].park_push {
                         // What the columns before came to, behind it, may yet show over what its column drew: tinted
                         // too (`VEIL_MARGIN`). At rest columns don't overlap, so nothing is parked here.
-                        let parked = remaps[(card.remap + map) as usize + usize::from(self.pixels[i].park_index as u8)];
+                        let parked = remaps[(card.remap + map) as usize + usize::from(self.pixels[i].park_index)];
                         if parked != 0 {
-                            self.pixels[i].park_index = u16::from(parked);
+                            self.pixels[i].park_index = parked;
                         }
                     }
-                    let remapped = remaps[(card.remap + map) as usize + usize::from(self.pixels[i].column_index as u8)];
+                    let remapped = remaps[(card.remap + map) as usize + usize::from(self.pixels[i].column_index)];
                     if remapped != 0 {
-                        self.pixels[i].column_index = u16::from(remapped);
+                        self.pixels[i].column_index = remapped;
                     }
                     if push < self.pixels[i].veil_push {
                         self.pixels[i].veil_push = push;
@@ -882,19 +848,17 @@ impl Band<'_> {
                     continue;
                 }
 
-                let mut tag = terrain;
                 if push > self.pixels[i].veil_push + VEIL_MARGIN && (self.veils[i].column != column || surface) {
                     let veiled = remaps[self.veils[i].map as usize + usize::from(index)];
                     if veiled != 0 {
                         index = veiled;
-                        tag = 0;
                     }
                 }
                 if self.pixels[i].column != column {
                     self.end_column(i);
                     self.pixels[i].column = column;
                 }
-                self.pixels[i].column_index = u16::from(index) | tag;
+                self.pixels[i].column_index = index;
                 self.pixels[i].column_push = push;
             }
         }
