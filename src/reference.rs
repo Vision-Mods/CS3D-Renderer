@@ -1201,6 +1201,120 @@ mod tests {
         }
     }
 
+    // Reduced from a frozen OpenLoco lean. At frames 40, 41, 42 the eye moves steadily,
+    // yet (430, 355) shows snow, grass, snow. Keep the slope and eye positions, not the
+    // game's art. Look only at the middle 24×24, well away from the diamond's edges.
+    fn snow_patch(column_width: u16, eye: Eye) -> [u8; 24 * 24] {
+        let mut atlas = vec![0; ATLAS_SIZE as usize * 64];
+        for (y, row) in atlas.chunks_mut(ATLAS_SIZE as usize).enumerate() {
+            for x in 0..64usize {
+                if x.abs_diff(32) + y.abs_diff(32) < 32 {
+                    row[x] = 5;
+                    // A mix of isolated gaps and runs, varying along both axes.
+                    if (3 * x + 5 * y + x * y) % 11 < 7 {
+                        row[64 + x] = 7;
+                    }
+                }
+            }
+        }
+        let mut cards = Vec::new();
+        for x in (0..64u16).step_by(column_width.into()) {
+            // The original tile starts at (400, 315). Translate the plane to tile-local coordinates.
+            let ground = Card {
+                depth: 19.8 + 315.0 / 6f32.sqrt(),
+                depth_step_y: 1.0 / 6f32.sqrt(),
+                anchor: [32.0, 32.0],
+                flags: (u32::from(x / column_width) << CARD_COLUMN_SHIFT) | CARD_SURFACE | CARD_GROUND,
+                padding: [x, 64 - x - column_width, 0, 0],
+                ..card(0, f32::from(x), 0.0, x, column_width, 64)
+            };
+            cards.push(ground);
+            cards.push(Card {
+                flags: ground.flags | CARD_OVERLAY,
+                atlas_x: 64 + x,
+                under: crate::geometry::Under {
+                    view_x: -i32::from(x),
+                    width: 64,
+                    height: 64,
+                    ..Default::default()
+                },
+                ..ground
+            });
+        }
+        let scene = Scene {
+            atlas: &atlas,
+            atlas_changed: 0..64,
+            cards: &cards,
+            remaps: &[],
+            view_per_pixel: 1.0,
+            sprite_scale: 1,
+        };
+        let target = Target {
+            viewport_x: 400,
+            viewport_y: 315,
+            width: 64,
+            height: 64,
+            frame_width: 719,
+            frame_height: 473,
+            ..Default::default()
+        };
+        let mut pixels = [0; 64 * 64];
+        ReferenceRenderer::default().draw(&scene, &target, eye, &mut pixels, 64);
+        std::array::from_fn(|i| pixels[(20 + i / 24) * 64 + 20 + i % 24])
+    }
+
+    fn snow_lean() -> [Eye; 3] {
+        [
+            (0.06237854, -0.02792794),
+            (0.07262598, -0.03262564),
+            (0.08283877, -0.03734887),
+        ]
+        .map(|(x, y)| Eye { x, y, z: 0.0 })
+    }
+
+    #[test]
+    fn snow_lean_controls() {
+        let rest = snow_patch(64, Eye::default());
+        assert!(rest.contains(&5) && rest.contains(&7));
+        assert_eq!(rest, snow_patch(32, Eye::default()));
+        let [before, during, after] = snow_lean().map(|eye| snow_patch(64, eye));
+        assert_ne!(before, rest, "lean must move the pattern");
+        assert!(before.contains(&5) && before.contains(&7));
+        assert_eq!(before, during);
+        assert_eq!(during, after);
+    }
+
+    #[test]
+    #[ignore = "known snow flashes across paint columns; remove ignore with the renderer fix"]
+    fn snow_gaps_do_not_flash_during_lean() {
+        // Compare at the SAME eye. The intact sprite can move freely, but cutting it
+        // into paint columns must never open or close a hole. Check the recorded
+        // triplet and sweep both directions so shifting the flash a frame won't pass.
+        let sweep = (-45..=45).map(|step| Eye {
+            x: step as f32 * 0.005,
+            y: step as f32 * -0.0025,
+            z: 0.0,
+        });
+        let mut mismatches = 0;
+        for eye in snow_lean().into_iter().chain(sweep) {
+            let whole = snow_patch(64, eye);
+            let split = snow_patch(32, eye);
+            for (i, (expected, actual)) in whole.into_iter().zip(split).enumerate() {
+                if expected != actual {
+                    if mismatches < 5 {
+                        let (x, y) = (420 + i % 24, 335 + i / 24);
+                        eprintln!("{eye:?} ({x}, {y}): whole {expected}, split {actual} (5 grass, 7 snow)");
+                    }
+                    mismatches += 1;
+                }
+            }
+        }
+        assert_eq!(
+            mismatches, 0,
+            "snow pixels differing solely because of a paint column cut"
+        );
+    }
+
     #[test]
     fn leaning_leaves_no_holes_in_water() {
         use crate::geometry::{Image, Placer, ViewRect};
