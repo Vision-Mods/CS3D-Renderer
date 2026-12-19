@@ -151,6 +151,7 @@ pub(crate) struct Renderer {
     pub camera: Camera,
     placer: Placer,
     renderers: Renderers,
+    terrain: crate::terrain::Terrain,
     images: Vec<Image>,
     /// A ground image's corners' heights from its base (by image and mask), at the rotation: None where the game's
     /// heights differed for it once
@@ -196,6 +197,7 @@ impl Renderer {
             camera: Camera::default(),
             placer: Placer::default(),
             renderers: Renderers::new(),
+            terrain: crate::terrain::Terrain::default(),
             images: Vec::new(),
             slopes: HashMap::default(),
             rotation: None,
@@ -601,7 +603,12 @@ impl Renderer {
             view_per_pixel,
             sprite_scale: 1 << zoom,
         };
-        let representative = self.renderers.draw(&scene, &target, eye, out, pitch as usize);
+        let output = crate::terrain::Output {
+            pixels: out,
+            pitch: pitch as usize,
+            filter: self.terrain.prepare(eye, || game.palette()),
+        };
+        let representative = self.renderers.draw(&scene, &target, eye, output);
 
         // How long it took, past the first frame of a run
         let in_run = self

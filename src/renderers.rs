@@ -13,6 +13,7 @@ use crate::camera::Eye;
 use crate::gpu::{Gpu, GpuError, SceneRenderer};
 use crate::options::Drawing;
 use crate::reference::{ReferenceRenderer, Scene, Target};
+use crate::terrain::Output;
 use std::ops::Range;
 use std::sync::mpsc;
 use std::time::Instant;
@@ -112,13 +113,13 @@ impl Renderers {
 
     /// Draws as `ReferenceRenderer::draw`. `scene.atlas_changed` are the rows drawn into since the last call. True
     /// when drawn as frames at this load will be, by the renderer kept: not one being timed or tried again.
-    pub fn draw(&mut self, scene: &Scene, view: &Target, eye: Eye, out: &mut [u8], pitch: usize) -> bool {
+    pub fn draw(&mut self, scene: &Scene, view: &Target, eye: Eye, mut output: Output<'_>) -> bool {
         self.owed = union(&self.owed, &scene.atlas_changed);
         if let Device::Opening(receiver, thread) = &mut self.device {
             let opened = match receiver.try_recv() {
                 Ok(opened) => opened,
                 Err(mpsc::TryRecvError::Empty) => {
-                    self.draw_on_cpu(scene, view, eye, out, pitch);
+                    self.draw_on_cpu(scene, view, eye, output);
                     return true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => Err(GpuError::Device("the GPU thread failed".into())),
@@ -146,13 +147,13 @@ impl Renderers {
         self.frame += 1;
 
         if !matches!(self.device, Device::Ready(_)) {
-            self.draw_on_cpu(scene, view, eye, out, pitch);
+            self.draw_on_cpu(scene, view, eye, output);
             return true;
         }
         let which = self.choose();
         let kept = self.kept() == Some(which);
         if which == Which::Cpu {
-            self.draw_on_cpu(scene, view, eye, out, pitch);
+            self.draw_on_cpu(scene, view, eye, output);
             return kept;
         }
         let Device::Ready(ready) = &mut self.device else {
@@ -168,7 +169,7 @@ impl Renderers {
             view_per_pixel: scene.view_per_pixel,
             sprite_scale: scene.sprite_scale,
         };
-        match renderer.draw(gpu, &owed, view, eye, out, pitch) {
+        match renderer.draw_into(gpu, &owed, view, eye, &mut output) {
             Ok(()) => {
                 self.record(Which::Gpu, start.elapsed().as_secs_f64());
                 self.owed = 0..0;
@@ -178,7 +179,7 @@ impl Renderers {
             Err(error) => {
                 eprintln!("CS3D Renderer: drawing on the CPU: {error}");
                 self.device = Device::None;
-                self.draw_on_cpu(scene, view, eye, out, pitch);
+                self.draw_on_cpu(scene, view, eye, output);
                 false
             }
         }
@@ -201,9 +202,9 @@ impl Renderers {
         })
     }
 
-    fn draw_on_cpu(&mut self, scene: &Scene, view: &Target, eye: Eye, out: &mut [u8], pitch: usize) {
+    fn draw_on_cpu(&mut self, scene: &Scene, view: &Target, eye: Eye, mut output: Output<'_>) {
         let start = Instant::now();
-        self.reference.draw(scene, view, eye, out, pitch);
+        self.reference.draw_into(scene, view, eye, &mut output);
         self.record(Which::Cpu, start.elapsed().as_secs_f64());
     }
 

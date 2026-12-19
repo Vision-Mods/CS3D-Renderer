@@ -29,6 +29,8 @@ pub const GROUND: u32 = 0x8;
 /// as the ground does, and the ground under them showed through as seams (in the snow). On cards too: seen a sprite
 /// pixel to a pixel, its dithering is kept to the pixels' checkerboard (`reference::Placed::snap`).
 pub const OVERLAY: u32 = 0x10;
+/// Land and its attachments, not water or cliff faces. Used by the motion filter.
+pub const TERRAIN: u32 = 0x20;
 pub const COLUMN_SHIFT: u32 = 8;
 
 /// An image as the game painted it, cropped to its paint column, with its sprite in the atlas
@@ -284,6 +286,7 @@ impl Placer {
                 width: image.width,
                 height: image.height,
                 flags: image.flags
+                    | if on_tile_slope(image) { TERRAIN } else { 0 }
                     | if sloped(image) && (image.flags & OVERLAY == 0 || under.width > 0) {
                         GROUND
                     } else {
