@@ -26,9 +26,11 @@ pub const GROUND: u32 = 0x8;
 /// An image's flag: SURFACE, but drawn over its tile's ground (an edge blend, snow, grid lines). It lies on the ground's
 /// planes, and on a sloped tile takes the margin only off its tile's ground (`Card::under`): within it the margin would
 /// fill in its holes (the edge blends' dithering) as the eye moves, but past it the overlays of neighbouring tiles part
-/// as the ground does, and the ground under them showed through as seams (in the snow). On cards too: seen a sprite
-/// pixel to a pixel, its dithering is kept to the pixels' checkerboard (`reference::Placed::snap`).
+/// as the ground does, and the ground under them showed through as seams (in the snow). Moved whole pixels
+/// (`reference::Placed::snap`), its ground says where its holes are, on level tiles too.
 pub const OVERLAY: u32 = 0x10;
+/// A surface other than the tile top, such as a cliff wall. Keep its perspective.
+pub const SIDE: u32 = 0x20;
 pub const COLUMN_SHIFT: u32 = 8;
 
 /// An image as the game painted it, cropped to its paint column, with its sprite in the atlas
@@ -93,6 +95,9 @@ pub struct Card {
     pub fold: [i32; 3],
     /// An overlay on a sloped tile (GROUND): its tile's ground sprite, which says where the tile is
     pub under: Under,
+    /// Tile centre in view units. All paint columns and overlays use the same point, on the
+    /// shared diagonal for folded tiles, to round lateral motion (`reference::Placed::snap`).
+    pub anchor: [f32; 2],
 }
 
 /// An overlay's tile's ground sprite (`Card::under`): where it is in the atlas and how far right and down of the
@@ -284,6 +289,11 @@ impl Placer {
                 width: image.width,
                 height: image.height,
                 flags: image.flags
+                    | if image.flags & SURFACE != 0 && !on_tile_slope(image) {
+                        SIDE
+                    } else {
+                        0
+                    }
                     | if sloped(image) && (image.flags & OVERLAY == 0 || under.width > 0) {
                         GROUND
                     } else {
@@ -293,6 +303,15 @@ impl Placer {
                 remap_size: image.remap_size,
                 fold,
                 under,
+                anchor: if on_tile_slope(image) {
+                    let (x, y) = rotate(f64::from(image.tile_x) + 16.0, f64::from(image.tile_y) + 16.0, rotation);
+                    let h = image.corner_heights;
+                    let i = diagonal(h);
+                    let z = (f64::from(h[i]) + f64::from(h[i + 2])) / 2.0;
+                    [(y - x - view_x) as f32, ((x + y) / 2.0 - z - view_y) as f32]
+                } else {
+                    [0.0; 2]
+                },
             }
         };
         // Across threads, each image's cards in their places, with the ground's heights, which the ground follows.
@@ -394,6 +413,12 @@ enum Planes {
     Folded(Plane, Plane, [i32; 3]),
 }
 
+// Fold along the diagonal whose ends are level (lower ones for a valley), as the game draws it.
+fn diagonal(h: [i32; 4]) -> usize {
+    let key = |d: usize| ((h[d] - h[d + 2]).abs(), h[d] + h[d + 2]);
+    usize::from(key(1) < key(0))
+}
+
 // The plane or planes an image lies on
 fn planes(image: &Image, rotation: u32) -> Planes {
     if !on_tile_slope(image) {
@@ -437,8 +462,7 @@ fn planes(image: &Image, rotation: u32) -> Planes {
         return Planes::One(facing_camera(plane, centre));
     }
     // Otherwise folded along the diagonal whose ends are level (lower ones, for a valley), as the game draws it
-    let diagonal = |d: usize| ((h[d] - h[d + 2]).abs(), h[d] + h[d + 2]);
-    let d = if diagonal(1) < diagonal(0) { 1 } else { 0 };
+    let d = diagonal(h);
     let (p, q, r, s) = (d, d + 2, d + 1, (d + 3) % 4);
 
     // Where the corners are on the screen, in half view units from the image's top-left

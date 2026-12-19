@@ -617,6 +617,9 @@ impl Renderer {
             let smoothed = self.draw_times.entry(key).or_insert(seconds);
             *smoothed += (seconds - *smoothed) * DRAW_SMOOTHING;
         }
+        if let Some(demo) = &self.demo {
+            demo.keep_lean(&scene, &target, eye, || game.palette());
+        }
         Ok(())
     }
 }

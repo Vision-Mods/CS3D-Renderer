@@ -17,13 +17,15 @@ struct Placed {
     push_y: i32,
     atlas_origin: u32, // the sprite's top-left, as an index into the atlas
     size: u32,         // width | height << 16
-    column: u32,       // the column + 1 | BLENDED | BLEND_SOURCE | NARROW | GROUND | SURFACE | UNDER | DITHER...
+    column: u32,       // the column + 1 | BLENDED | BLEND_SOURCE | NARROW | GROUND | SURFACE | UNDER | DITHER | DITHER_ODD | SNAP
     remap: u32,
     remap_size: u32,
     under_origin: u32, // an overlay's tile's ground sprite (reference.rs `Placed::under_origin`)
     under_size: u32,
     under_x: i32,
     under_y: i32,
+    snap_x: i32,       // the sprite's top-left moved whole pixels (reference.rs `Placed::snap`)
+    snap_y: i32,
 }
 
 struct Params {
@@ -37,7 +39,8 @@ struct Params {
 }
 
 const ATLAS_SIZE: u32 = 8192u;
-const COLUMN_MASK: u32 = 0xFFFFu;
+const COLUMN_MASK: u32 = 0x7FFFu;
+const FILLED: u32 = 0x8000u;
 const BLENDED: u32 = 0x10000u;
 const BLEND_SOURCE: u32 = 0x20000u;
 const NARROW: u32 = 0x40000u;
@@ -46,6 +49,7 @@ const SURFACE: u32 = 0x100000u;
 const UNDER: u32 = 0x200000u;
 const DITHER: u32 = 0x400000u;     // reference.rs `Placed::dither`, and its parity
 const DITHER_ODD: u32 = 0x800000u;
+const SNAP: u32 = 0x1000000u;
 const VEIL_MARGIN: i32 = 256; // reference.rs VEIL_MARGIN
 const OFF: vec2<i32> = vec2<i32>(-1, -1);
 
@@ -426,17 +430,9 @@ struct Pixel {
     veil_column: u32,
 }
 
-// A card at pixel x of the row, st the sprite pixel there (or OFF)
-fn visit(p: ptr<function, Pixel>, card: Placed, x: i32, st: vec2<i32>) {
-    if x < card.left || x >= card.right || st.x < 0 {
-        return;
-    }
-    let s = st.x;
-    let t = st.y;
-    var index = atlas_index(card.atlas_origin + u32(t) * ATLAS_SIZE + u32(s));
-    if index == 0u {
-        return;
-    }
+// A visible sprite pixel, either its own or only filling in (reference.rs `Band::draw`)
+fn paint(p: ptr<function, Pixel>, card: Placed, s: i32, t: i32, colour: u32, fills: bool) {
+    var index = colour;
     let push = card.push + card.push_x * s + card.push_y * t;
     let card_column = card.column & COLUMN_MASK;
 
@@ -448,7 +444,7 @@ fn visit(p: ptr<function, Pixel>, card: Placed, x: i32, st: vec2<i32>) {
         if map + 256u > card.remap_size {
             return;
         }
-        if (*p).column != card_column {
+        if ((*p).column & COLUMN_MASK) != card_column {
             if (*p).column != 0u && (*p).column_push <= (*p).park_push {
                 (*p).park_index = (*p).column_index;
                 (*p).park_push = (*p).column_push;
@@ -486,15 +482,48 @@ fn visit(p: ptr<function, Pixel>, card: Placed, x: i32, st: vec2<i32>) {
             index = veiled;
         }
     }
-    if (*p).column != card_column {
+    if ((*p).column & COLUMN_MASK) != card_column {
         if (*p).column != 0u && (*p).column_push <= (*p).park_push {
             (*p).park_index = (*p).column_index;
             (*p).park_push = (*p).column_push;
         }
-        (*p).column = card_column;
     }
+    (*p).column = card_column | select(0u, FILLED, fills);
     (*p).column_index = index;
-    (*p).column_push = push;
+    (*p).column_push = select(push, params.max_push, fills);
+}
+
+// Draw the sprite moved whole pixels. Only a gap past a surface's outline can need the homography;
+// never tint twice or fill over a neighbour's own pixel in this column.
+fn draw_snapped(p: ptr<function, Pixel>, card: Placed, x: i32, y: i32) -> bool {
+    if x < card.left || x >= card.right {
+        return false;
+    }
+    let s = x - card.snap_x;
+    let t = y - card.snap_y;
+    let can_fill = (card.column & (SURFACE | BLENDED)) == SURFACE && (*p).column != (card.column & COLUMN_MASK);
+    if inside(card, s, t) {
+        let index = atlas_index(card.atlas_origin + u32(t) * ATLAS_SIZE + u32(s));
+        if index != 0u {
+            paint(p, card, s, t, index, false);
+            return false;
+        }
+        if can_fill && (card.column & UNDER) != 0u && under_shows(card, s, t) {
+            return false;
+        }
+    }
+    return can_fill;
+}
+
+// A sprite pixel as placed, or OFF
+fn visit(p: ptr<function, Pixel>, card: Placed, x: i32, st: vec2<i32>, fills: bool) {
+    if x < card.left || x >= card.right || st.x < 0 {
+        return;
+    }
+    let index = atlas_index(card.atlas_origin + u32(st.y) * ATLAS_SIZE + u32(st.x));
+    if index != 0u {
+        paint(p, card, st.x, st.y, index, fills);
+    }
 }
 
 fn resolve(p: Pixel) -> u32 {
@@ -528,6 +557,17 @@ fn draw(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gro
         let card = placed[tile_cards[n]];
         if y < card.top || y >= card.bottom || x + 3 < card.left || x >= card.right {
             continue;
+        }
+        let fills = (card.column & SNAP) != 0u;
+        var need = vec4<bool>(true);
+        if fills {
+            need.x = draw_snapped(&p0, card, x, y);
+            need.y = draw_snapped(&p1, card, x + 1, y);
+            need.z = draw_snapped(&p2, card, x + 2, y);
+            need.w = draw_snapped(&p3, card, x + 3, y);
+            if !any(need) {
+                continue;
+            }
         }
         // Half pixels from the box's top-left
         let px = 2 * (x - card.left) + 1;
@@ -585,10 +625,10 @@ fn draw(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gro
                 st3 = plain64_at(card, x + 3, y, u3, v3, w3);
             }
         }
-        visit(&p0, card, x, st0);
-        visit(&p1, card, x + 1, st1);
-        visit(&p2, card, x + 2, st2);
-        visit(&p3, card, x + 3, st3);
+        if need.x { visit(&p0, card, x, st0, fills); }
+        if need.y { visit(&p1, card, x + 1, st1, fills); }
+        if need.z { visit(&p2, card, x + 2, st2, fills); }
+        if need.w { visit(&p3, card, x + 3, st3, fills); }
     }
 
     frame[id.y * params.pitch_words + id.x] =
